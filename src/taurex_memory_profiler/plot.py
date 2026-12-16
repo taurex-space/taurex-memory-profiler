@@ -61,6 +61,7 @@ import matplotlib
 
 matplotlib.use("Agg")  # headless — works over SSH
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
@@ -1153,6 +1154,429 @@ def _weighted_range(samples, weights, limits=(0.001, 0.999)):
     return float(low), float(high)
 
 
+def _weighted_quantile(samples, quantiles, weights=None):
+    """Quantiles of weighted samples, as ``corner.quantile`` computes them."""
+    values = np.asarray(samples, dtype=float)
+    quantiles = np.atleast_1d(quantiles)
+    if np.any((quantiles < 0.0) | (quantiles > 1.0)):
+        raise ValueError("quantiles must be between 0 and 1")
+    if weights is None:
+        return np.percentile(values, 100.0 * quantiles)
+    mass = np.asarray(weights, dtype=float)
+    if mass.shape != values.shape:
+        raise ValueError("weights must match the number of samples")
+    order = np.argsort(values)
+    ordered, mass = values[order], mass[order]
+    total = mass.sum()
+    if not total > 0:
+        return np.percentile(values, 100.0 * quantiles)
+    cumulative = np.cumsum(mass) / total
+    return np.interp(quantiles,
+                     np.concatenate(([0.0], cumulative)),
+                     np.concatenate(([ordered[0]], ordered)))
+
+
+def _smooth_1d(values, sigma):
+    """Gaussian smoothing with a small numpy kernel (no scipy needed)."""
+    if sigma is None or sigma <= 0:
+        return np.asarray(values, dtype=float)
+    radius = max(1, int(np.ceil(3.0 * sigma)))
+    grid = np.arange(-radius, radius + 1)
+    kernel = np.exp(-0.5 * (grid / sigma) ** 2)
+    kernel /= kernel.sum()
+    return np.convolve(values, kernel, mode="same")
+
+
+def _smooth_2d(histogram, sigma):
+    """Separable Gaussian smoothing of a 2-D histogram."""
+    if sigma is None or sigma <= 0:
+        return histogram
+    along_y = np.apply_along_axis(lambda column: _smooth_1d(column, sigma), 0, histogram)
+    return np.apply_along_axis(lambda row: _smooth_1d(row, sigma), 1, along_y)
+
+
+# the sigma contour levels of `taurex.plot.corner`
+CORNER_LEVELS = 1.0 - np.exp(-0.5 * np.arange(0.5, 2.1, 0.5) ** 2)
+
+
+def _resolve_parameter(name: str, names) -> str:
+    """The fitted parameter called `name`, also accepting a unique substring."""
+    if name in names:
+        return name
+    exact = [candidate for candidate in names if candidate.lower() == name.lower()]
+    if exact:
+        return exact[0]
+    partial = [candidate for candidate in names if name.lower() in candidate.lower()]
+    if len(partial) == 1:
+        return partial[0]
+    raise ValueError(f"unknown fitted parameter '{name}'; available: {', '.join(names)}")
+
+
+def _corner_2d(ax, x, y, x_range, y_range, weights, color, bins, sigma,
+               fill=True, fill_alpha=None):
+    """One lower-triangle corner panel: histogram, contours and density fill."""
+    histogram, x_edges, y_edges = np.histogram2d(
+        np.asarray(x, dtype=float), np.asarray(y, dtype=float), bins=bins,
+        range=[x_range, y_range], weights=weights)
+    histogram = _smooth_2d(histogram, sigma)
+    flat = np.sort(histogram.ravel())[::-1]
+    if not flat[0] > 0:
+        ax.set_xlim(x_range)
+        ax.set_ylim(y_range)
+        return
+    cumulative = np.cumsum(flat) / flat.sum()
+    levels = np.empty(len(CORNER_LEVELS))
+    for index, level in enumerate(CORNER_LEVELS):
+        below = flat[cumulative <= level]
+        levels[index] = below[-1] if below.size else flat[0]
+    levels.sort()
+    same = np.diff(levels) == 0
+    while np.any(same):
+        levels[np.where(same)[0][0]] *= 1.0 - 1e-4
+        levels.sort()
+        same = np.diff(levels) == 0
+
+    x_centres = 0.5 * (x_edges[1:] + x_edges[:-1])
+    y_centres = 0.5 * (y_edges[1:] + y_edges[:-1])
+    height, width = histogram.shape
+    padded = histogram.min() + np.zeros((height + 4, width + 4))
+    padded[2:-2, 2:-2] = histogram
+    padded[2:-2, 1] = histogram[:, 0]
+    padded[2:-2, -2] = histogram[:, -1]
+    padded[1, 2:-2] = histogram[0]
+    padded[-2, 2:-2] = histogram[-1]
+    padded[1, 1] = histogram[0, 0]
+    padded[1, -2] = histogram[0, -1]
+    padded[-2, 1] = histogram[-1, 0]
+    padded[-2, -2] = histogram[-1, -1]
+    x_steps = np.diff(x_centres[:2])
+    y_steps = np.diff(y_centres[:2])
+    x_padded = np.concatenate([x_centres[0] + np.array([-2, -1]) * x_steps,
+                               x_centres,
+                               x_centres[-1] + np.array([1, 2]) * x_steps])
+    y_padded = np.concatenate([y_centres[0] + np.array([-2, -1]) * y_steps,
+                               y_centres,
+                               y_centres[-1] + np.array([1, 2]) * y_steps])
+    if fill:
+        base = to_rgba(color)
+        if fill_alpha is None:
+            alphas = np.linspace(0.15, 0.55, len(levels) + 1)
+        else:
+            alphas = np.full(len(levels) + 1, fill_alpha)
+        fills = [(base[0], base[1], base[2], alpha) for alpha in alphas]
+        ax.contourf(x_padded, y_padded, padded.T,
+                    [0.0, *levels, histogram.max() * (1.0 + 1e-4)],
+                    colors=fills, antialiased=False)
+    ax.contour(x_padded, y_padded, padded.T, levels, colors=[color], linewidths=1.0)
+    ax.set_xlim(x_range)
+    ax.set_ylim(y_range)
+
+
+def plot_corner(results: dict[str, dict], base: Path, params=None,
+                bins: int = 60, sigma: float = 1.5):
+    """Triangular corner plot of the fitted parameters, as taurex-plot draws it.
+
+    The diagonal shows the weighted 1-D posterior of each parameter with the
+    16/50/84 percentiles; the lower triangle shows the weighted 2-D posterior.
+    Several runs are overlaid in their comparison colours, and a single run uses
+    the same filled-contour style of `taurex-plot`.
+    """
+    with_samples = {label: model for label, model in results.items()
+                    if "tracedata" in model and model.get("names")}
+    if not with_samples:
+        print("  no corner plotted: the outputs carry no tracedata")
+        return
+    first = next(iter(with_samples.values()))
+    all_names = first["names"]
+    if params:
+        chosen = [_resolve_parameter(name, all_names) for name in params]
+    else:
+        chosen = list(all_names)
+    runs = []
+    for label, model in with_samples.items():
+        if not all(name in model["names"] for name in chosen):
+            print(f"  {label}: skipping corner plot, it lacks some fitted parameters")
+            continue
+        columns = [model["names"].index(name) for name in chosen]
+        runs.append((label, model["tracedata"][:, columns], model["weights"]))
+    if not runs:
+        print("  no corner plotted: no run has all the requested parameters")
+        return
+    latex = first.get("latex") or []
+    if len(latex) == len(all_names):
+        labels = [latex[all_names.index(name)] for name in chosen]
+    else:
+        labels = chosen
+    ranges = []
+    for index in range(len(chosen)):
+        values = np.concatenate([samples[:, index] for _lbl, samples, _w in runs])
+        mass = np.concatenate([weights for _lbl, _samples, weights in runs])
+        low, high = _weighted_range(values, mass, limits=(0.001, 0.999))
+        pad = 0.05 * (high - low)
+        ranges.append((low - pad, high + pad))
+
+    count = len(chosen)
+    factor = 2.0
+    side = 0.5 * factor
+    top = 0.2 * factor
+    gap = 0.05
+    plot_size = factor * count + factor * (count - 1) * gap
+    size = side + plot_size + top
+    fig, axes = plt.subplots(count, count, figsize=(size, size), squeeze=False)
+    top_fraction = (side + plot_size) / size - 0.015
+    fig.subplots_adjust(left=side / size, bottom=side / size,
+                        right=(side + plot_size) / size,
+                        top=top_fraction, wspace=gap, hspace=gap)
+    overlay = len(runs) > 1
+    colours = [RUN_COLOURS[index % len(RUN_COLOURS)]
+               for index in range(len(runs))]
+    for row in range(count):
+        for column in range(count):
+            ax = axes[row][column]
+            if column > row:
+                ax.axis("off")
+                continue
+            if row == column:
+                for (label, samples, weights), colour in zip(runs, colours):
+                    ax.hist(samples[:, row], bins=bins, range=ranges[row],
+                            weights=weights, density=True, histtype="step",
+                            color=colour, lw=1.4)
+                    q16, q50, q84 = _weighted_quantile(
+                        samples[:, row], [0.16, 0.5, 0.84], weights=weights)
+                    for quantile in (q16, q50, q84):
+                        ax.axvline(quantile, ls="dashed", color=colour,
+                                   lw=0.8, alpha=0.8)
+                if not overlay:
+                    q16, q50, q84 = _weighted_quantile(
+                        runs[0][1][:, row], [0.16, 0.5, 0.84], weights=runs[0][2])
+                    low_err, high_err = q50 - q16, q84 - q50
+                    title = (f"{labels[row]} = "
+                             rf"${{{q50:.2f}}}_{{-{low_err:.2f}}}^{{+{high_err:.2f}}}$")
+                    ax.set_title(title, fontsize=11)
+            else:
+                for (label, samples, weights), colour in zip(runs, colours):
+                    _corner_2d(ax, samples[:, column], samples[:, row],
+                               ranges[column], ranges[row], weights, colour,
+                               bins, sigma, fill=True,
+                               fill_alpha=0.18 if overlay else None)
+            ax.set_xlim(ranges[column])
+            ax.set_ylim(ranges[row])
+            if row == column:
+                ymin, ymax = ax.get_ylim()
+                ax.set_ylim(-0.1 * ymax, 1.1 * ymax)
+                ax.set_yticks([])
+            if row != count - 1:
+                ax.set_xticklabels([])
+            else:
+                ax.tick_params(axis="x", labelrotation=45, labelsize=8)
+                ax.set_xlabel(labels[column], fontsize=16, labelpad=8)
+            if column != 0:
+                ax.set_yticklabels([])
+            else:
+                ax.tick_params(axis="y", labelrotation=45, labelsize=8)
+                ax.set_ylabel(labels[row], fontsize=16, labelpad=8)
+            if row != column:
+                ax.locator_params(nbins=4)
+    if overlay:
+        handles = [Line2D([], [], color=colour, label=label)
+                   for (label, _samples, _w), colour in zip(runs, colours)]
+        fig.legend(handles=handles, loc="upper right",
+                   bbox_to_anchor=(0.98, 0.98), prop={"size": 14}, frameon=False)
+    _run_title(fig, "Corner plot", [label for label, _s, _w in runs], size=15.0)
+    save_fig(fig, base)
+
+
+def _find_peak_regions(samples, weights, peaks, bins=80, sigma=2.0):
+    """Find up to `peaks` separated peaks and the region belonging to each.
+
+    Peaks are the largest local maxima of the smoothed, weighted 1-D posterior
+    that are separated by at least 10% of its range. Adjacent peaks are split
+    at the minimum density between them, so every sample belongs to at most one
+    peak and the outer peaks run to the ends of the distribution.
+    """
+    values = np.asarray(samples, dtype=float)
+    mass = np.asarray(weights, dtype=float)
+    peaks = int(peaks)
+    if peaks < 1:
+        raise ValueError("peaks must be at least 1")
+    low, high = _weighted_range(values, mass, limits=(0.001, 0.999))
+    if not high > low:
+        low, high = float(values.min()), float(values.max())
+    if not high > low:
+        return [float(np.average(values, weights=mass))], [], [np.arange(len(values))]
+    density, edges = np.histogram(values, bins=bins, range=(low, high),
+                                  weights=mass, density=True)
+    density = _smooth_1d(density, sigma)
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    maxima = [(density[index], centres[index])
+              for index in range(1, len(density) - 1)
+              if density[index] > density[index - 1]
+              and density[index] >= density[index + 1]]
+    maxima.sort(reverse=True)
+    span = high - low
+    chosen = []
+    for height, centre in maxima:
+        if all(abs(centre - other) > 0.1 * span for _h, other in chosen):
+            chosen.append((height, centre))
+        if len(chosen) == peaks:
+            break
+    if not chosen:
+        median = float(_weighted_quantile(values, [0.5], weights=mass)[0])
+        return [median], [], [np.arange(len(values))]
+    chosen.sort(key=lambda item: item[1])
+    positions = [float(centre) for _height, centre in chosen]
+    boundaries = []
+    for left, right in zip(positions[:-1], positions[1:]):
+        mask = (centres >= left) & (centres <= right)
+        between = np.where(mask)[0]
+        if between.size:
+            boundaries.append(float(centres[between[np.argmin(density[between])]]))
+        else:
+            boundaries.append(0.5 * (left + right))
+    region_edges = [-np.inf] + boundaries + [np.inf]
+    regions = []
+    for start, stop in zip(region_edges[:-1], region_edges[1:]):
+        regions.append(np.where((values >= start) & (values < stop))[0])
+    return positions, boundaries, regions
+
+
+def _draw_weighted_samples(indices, weights, count, rng):
+    """Draw up to `count` weighted samples from `indices` without replacement."""
+    if len(indices) == 0:
+        return np.array([], dtype=int)
+    probabilities = np.asarray(weights[indices], dtype=float)
+    keep = probabilities > 0
+    indices = np.asarray(indices)[keep]
+    probabilities = probabilities[keep]
+    if len(indices) == 0:
+        return np.array([], dtype=int)
+    size = min(int(count), len(indices))
+    if size == len(indices):
+        return rng.permutation(indices)
+    return rng.choice(indices, size=size, replace=False,
+                      p=probabilities / probabilities.sum())
+
+
+def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
+                      count: int = 30, peaks: int = 2, seed=0, bins: int = 80):
+    """Plot equal samples from the peaks of `param` for every run.
+
+    Up to `peaks` separated peaks of the weighted 1-D posterior of `param` are
+    located per run and split at the valleys between them. Up to `count`
+    weighted samples are drawn from every peak region, so each peak contributes
+    the same number of samples regardless of its posterior mass.
+    """
+    with_samples = {label: model for label, model in results.items()
+                    if "tracedata" in model and model.get("names")}
+    if not with_samples:
+        print("  no mode samples plotted: the outputs carry no tracedata")
+        return
+    first = next(iter(with_samples.values()))
+    try:
+        param_name = _resolve_parameter(param, first["names"])
+    except ValueError as error:
+        print(f"  no mode samples plotted: {error}")
+        return
+    peaks = int(peaks)
+    if peaks < 1:
+        raise ValueError("peaks must be at least 1")
+    models = []
+    for label, model in with_samples.items():
+        if param_name not in model["names"]:
+            print(f"  {label}: skipping mode samples, no '{param_name}'")
+            continue
+        models.append((label, model, model["names"].index(param_name)))
+    if not models:
+        return
+    print(f"  mode samples: {param_name}, {peaks} peak(s), "
+          f"up to {count} samples per peak and run")
+    rng = np.random.default_rng(seed)
+    groups = {}
+    analyses = {}
+    for label, model, column in models:
+        samples = model["tracedata"][:, column]
+        weights = model["weights"]
+        positions, boundaries, regions = _find_peak_regions(
+            samples, weights, peaks, bins=bins)
+        analyses[label] = (positions, boundaries, regions)
+        if len(positions) < peaks:
+            print(f"    {label}: warning: found {len(positions)} of {peaks} "
+                  f"requested peaks")
+        peak_text = ", ".join(f"{position:.3g}" for position in positions)
+        boundary_text = (", ".join(f"{boundary:.3g}" for boundary in boundaries)
+                         if boundaries else "none")
+        mass_text = ", ".join(f"{weights[region].sum():.3f}" for region in regions)
+        print(f"    {label}: peaks [{peak_text}], boundaries [{boundary_text}], "
+              f"masses [{mass_text}]")
+        selected = [_draw_weighted_samples(region, weights, count, rng)
+                    for region in regions]
+        selected += [np.array([], dtype=int) for _ in range(peaks - len(selected))]
+        groups[label] = selected
+
+    names = first["names"]
+    latex = first.get("latex") or []
+    columns = 4
+    rows = int(np.ceil(len(names) / columns))
+    fig, axes = plt.subplots(rows, columns, figsize=(4.0 * columns, 3.2 * rows),
+                             squeeze=False)
+    labels = [label for label, _model, _column in models]
+    colours = [RUN_COLOURS[index % len(RUN_COLOURS)] for index in range(len(models))]
+    for index, name in enumerate(names):
+        ax = axes[index // columns][index % columns]
+        for run_index, (label, model, _column) in enumerate(models):
+            if name not in model["names"]:
+                continue
+            value_column = model["names"].index(name)
+            values = model["tracedata"][:, value_column]
+            base_x = peaks * run_index
+            for peak_index in range(peaks):
+                chosen = groups[label][peak_index]
+                if len(chosen) == 0:
+                    continue
+                y = values[chosen]
+                jitter = rng.uniform(-0.12, 0.12, size=len(y))
+                ax.scatter(base_x + peak_index + jitter, y, s=12, alpha=0.65,
+                           color=colours[run_index], edgecolors="none")
+            if name == param_name:
+                positions, boundaries, _regions = analyses[label]
+                for boundary in boundaries:
+                    ax.plot([base_x - 0.35, base_x + peaks - 0.65],
+                            [boundary, boundary], color=colours[run_index],
+                            ls="--", lw=0.9, alpha=0.7)
+        ax.set_title(latex[index] if index < len(latex) else name, fontsize=11)
+        ax.set_xticks(range(peaks * len(models)))
+        tick_labels = []
+        for label in labels:
+            tick_labels += [f"{label}\npeak {peak + 1}" for peak in range(peaks)]
+        if index // columns == rows - 1:
+            ax.set_xticklabels(tick_labels, fontsize=7)
+        else:
+            ax.set_xticklabels([])
+        if index % columns == 0:
+            ax.set_ylabel("value", fontsize=10)
+        for run_index in range(1, len(models)):
+            ax.axvline(peaks * run_index - 0.5, color=GRID, lw=0.8)
+
+    free = [axes[index // columns][index % columns]
+            for index in range(len(names), rows * columns)]
+    for ax in free:
+        ax.axis("off")
+    handles = [Line2D([], [], color=colour, marker="o", ls="none", label=label)
+               for label, colour in zip(labels, colours)]
+    if free:
+        target = free[0]
+        target.axis("on")
+        target.set_xticks([])
+        target.set_yticks([])
+        target.legend(handles=handles, loc="center left", frameon=False,
+                      prop={"size": 11})
+    else:
+        fig.legend(handles=handles, loc="upper right", frameon=False, prop={"size": 11})
+    _run_title(fig, f"Posterior samples by {param_name} peak", labels)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    save_fig(fig, base)
+
+
 def plot_posteriors(results: dict[str, dict], base: Path):
     """The sampled posterior of every fitted parameter, one step per run."""
     with_samples = {label: model for label, model in results.items()
@@ -1226,7 +1650,10 @@ def finished_output(run: Run, output: Path) -> Path | None:
 
 
 def compare_results(runs: list[Run], out_root: Path,
-                    explicit: dict[str | None, Path] | None = None):
+                    explicit: dict[str | None, Path] | None = None,
+                    corner: bool = False, corner_params=None,
+                    mode_samples: bool = False, sample_param=None,
+                    sample_count: int = 30, sample_peaks: int | None = 2):
     """Read every run's results and write one comparison figure per quantity."""
     explicit = explicit or {}
     results: dict[str, dict] = {}
@@ -1253,16 +1680,33 @@ def compare_results(runs: list[Run], out_root: Path,
                   "point at the finished output with --output)")
             continue
         results[run.label] = result
-    if len(results) < 2:
+    if len(results) < 2 and not (corner or mode_samples):
         print("  no results figures: fewer than two runs have a finished output")
         return
     stem = "_vs_".join(safe(label) for label in results)
-    for name, plot in (("spectra", plot_spectrum),
-                       ("contributions", plot_contributions),
-                       ("tp_profiles", plot_tp_profile),
-                       ("mixratios", plot_mixratios),
-                       ("posteriors", plot_posteriors)):
-        plot(results, out_root / f"compare_{name}_{stem}")
+    if len(results) >= 2:
+        for name, plot in (("spectra", plot_spectrum),
+                           ("contributions", plot_contributions),
+                           ("tp_profiles", plot_tp_profile),
+                           ("mixratios", plot_mixratios),
+                           ("posteriors", plot_posteriors)):
+            plot(results, out_root / f"compare_{name}_{stem}")
+    if corner:
+        for label, result in results.items():
+            plot_corner({label: result}, out_root / f"corner_{safe(label)}",
+                        params=corner_params)
+        if len(results) > 1:
+            plot_corner(results, out_root / f"compare_corner_{stem}",
+                        params=corner_params)
+    if mode_samples:
+        if not sample_param:
+            raise ValueError("--mode-samples requires --sample-param")
+        if sample_peaks is None:
+            raise ValueError("--mode-samples requires --sample-peaks")
+        plot_mode_samples(results,
+                          out_root / f"compare_samples_{safe(sample_param)}_{stem}",
+                          param=sample_param, count=sample_count,
+                          peaks=sample_peaks)
 
 
 def print_summary(run: Run, limit_gb: float, project_ranks: int):
@@ -1486,6 +1930,23 @@ def parse_args(argv=None):
                              "a plain FILE for every run)")
     parser.add_argument("--no-results", "--no-retrieval-plots", action="store_true",
                         help="do not draw the results of the compared runs")
+    parser.add_argument("--corner", action="store_true",
+                        help="also draw a triangular corner plot of the fitted parameters "
+                             "(one per run and one overlay)")
+    parser.add_argument("--corner-params", nargs="+", default=None, metavar="NAME",
+                        help="fitted parameters to show in the corner plot [all]")
+    parser.add_argument("--mode-samples", action="store_true",
+                        help="also draw posterior samples from the peaks of "
+                             "--sample-param, grouped by run")
+    parser.add_argument("--sample-param", default=None, metavar="NAME",
+                        help="fitted parameter whose peaks split the samples "
+                             "(required with --mode-samples)")
+    parser.add_argument("--sample-count", type=int, default=30, metavar="N",
+                        help="number of samples to draw per peak and run [30]")
+    parser.add_argument("--sample-peaks", type=int, default=None, metavar="N",
+                        help="number of peaks of --sample-param to define; the same "
+                             "number of samples is drawn from each "
+                             "(required with --mode-samples)")
     parser.add_argument("--report", default=None, metavar="PATH",
                         help="also write a short markdown report of peaks and timings")
     parser.add_argument("--killed", dest="killed", action="store_true", default=None,
@@ -1502,7 +1963,15 @@ def parse_args(argv=None):
                         help="keep every run that shares a name, instead of deleting "
                              "the older ones")
     parser.set_defaults(old_runs="delete")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode_samples:
+        if not args.sample_param:
+            parser.error("--mode-samples requires --sample-param")
+        if args.sample_peaks is None:
+            parser.error("--mode-samples requires --sample-peaks")
+        if args.sample_peaks < 1:
+            parser.error("--sample-peaks must be at least 1")
+    return args
 
 
 def split_spec(spec: str):
@@ -1697,8 +2166,13 @@ def main(argv=None):
     for spec in args.output or []:
         spec_label, spec_path, _ = split_spec(spec)
         explicit[spec_label] = spec_path.expanduser().resolve()
-    if len(runs) > 1 and not args.no_results:
-        compare_results(runs, out_root, explicit)
+    if not args.no_results and (len(runs) > 1 or args.corner or args.mode_samples):
+        compare_results(runs, out_root, explicit, corner=args.corner,
+                        corner_params=args.corner_params,
+                        mode_samples=args.mode_samples,
+                        sample_param=args.sample_param,
+                        sample_count=args.sample_count,
+                        sample_peaks=args.sample_peaks)
 
     # --compare also draws each run on its own, so the runs are readable one by
     # one before they are overlaid.

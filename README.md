@@ -225,6 +225,12 @@ job unless `--job` or `--select` is given.
 | `--title TEXT` | custom title for the comparison figure |
 | `--output [LABEL=]FILE` | the output of a compared run, when it is not the `-o` recorded in `run_<jobid>.meta` |
 | `--no-results` | do not draw the results of the compared runs |
+| `--corner` | also draw a taurex-plot-style triangular corner plot of the fitted parameters, one per run and one overlay |
+| `--corner-params NAME ...` | fitted parameters shown in the corner plot [all] |
+| `--mode-samples` | draw posterior samples from the peaks of `--sample-param`, grouped by run |
+| `--sample-param NAME` | fitted parameter whose peaks split the sample groups (required with `--mode-samples`) |
+| `--sample-peaks N` | number of peaks to define in `--sample-param`; the same number of samples is drawn from each (required with `--mode-samples`) |
+| `--sample-count N` | samples drawn per peak and run [30] |
 | `--output-dir DIR` | where to write the figures |
 | `--killed` / `--not-killed` | force the OOM marker instead of auto-detecting it |
 | `--delete-old` / `--keep-old` | what to do when several runs share a name: delete the older ones (**the default**), or keep them |
@@ -254,6 +260,8 @@ the runs come from several directories, or wherever `--output-dir` points:
   the same axes (below).
 * `memory_<label>_peak.png` — bar chart of the peak, for runs that only have an
   `sacct` dump.
+* `corner_<label>.png`, `compare_corner_<a>_vs_...png` — optional triangular corner plot of the fitted parameters (`--corner`).
+* `compare_samples_<param>_<a>_vs_...png` — optional posterior samples from the peaks of `<param>` (`--mode-samples`).
 * `memory_<label>_per_node.png`, `memory_<label>_top<N>.png` — optional breakdowns.
 
 Typical output, comparing two 2-node runs of 256 ranks:
@@ -397,6 +405,11 @@ one curve per run:
 | `compare_tp_profiles_*.png` | temperature against pressure, with ±1σ, per run |
 | `compare_mixratios_*.png` | the active gases against pressure, per run |
 | `compare_posteriors_*.png` | the sampled posterior of every fitted parameter, one histogram per run |
+
+Two optional analyses probe the posterior in more detail:
+
+* `--corner` writes `corner_<label>.png` per run and `compare_corner_*.png` overlaying them, in the `taurex-plot` corner style: weighted 1-D histograms with their 16/50/84 percentiles on the diagonal and filled 2-D contours below.
+* `--mode-samples` requires `--sample-param` and `--sample-peaks N`: it finds up to N separated peaks in the weighted 1-D posterior of that parameter for each run, splits adjacent peaks at the valley between them, and draws `--sample-count` (default 30) weighted samples from every peak and run, so every peak contributes the same number of samples. The figure shows the selected samples across every fitted parameter, so a multimodal abundance can be checked against the correlated parameters of both runs; the terminal prints the detected peaks, their boundaries and each peak's posterior mass. The HDF5 outputs store the posterior sample vectors, not per-sample spectra, so the figure plots those parameter samples.
 
 The figures keep the `taurex-plot` style — same sizes, axis labels, scales, the
 `Paired` colours, the ±1σ/±2σ spectrum bands and the same legend placement — so a

@@ -541,6 +541,76 @@ def test_read_result_of_a_light_output():
         assert result["observed"]["spectrum"].size == 4
 
 
+def test_corner_and_mode_samples_are_optional():
+    """--corner draws the corner plot and --mode-samples draws both H2O modes."""
+    try:
+        import matplotlib
+        import numpy as np
+    except ImportError:
+        print("SKIP test_corner_and_mode_samples_are_optional (no deps)")
+        return
+    matplotlib.use("Agg")
+    sys.path.insert(0, str(SRC))
+    from taurex_memory_profiler import plot as plotmod
+
+    rng = np.random.default_rng(0)
+    h2o = np.concatenate([rng.normal(-4.0, 0.2, size=250),
+                          rng.normal(-1.5, 0.2, size=250)])
+    temperature = np.concatenate([rng.normal(420.0, 30.0, 250),
+                                  rng.normal(320.0, 30.0, 250)])
+
+    def fake(h2o_values, temperature_values):
+        return {
+            "names": ["log_H2O", "T"],
+            "latex": [r"$\log(\mathrm{H_2O})$", "$T$"],
+            "tracedata": np.column_stack([h2o_values, temperature_values]),
+            "weights": np.ones(len(h2o_values)),
+        }
+
+    bimodal = fake(h2o, temperature)
+    single = fake(rng.normal(-4.0, 0.3, size=300),
+                  rng.normal(400.0, 40.0, size=300))
+    args = plotmod.parse_args(["--corner", "--mode-samples", "--sample-count", "20",
+                               "--corner-params", "log_H2O", "T",
+                               "--sample-param", "H2O", "--sample-peaks", "2"])
+    assert args.corner and args.mode_samples
+    assert args.sample_count == 20 and args.sample_param == "H2O"
+    assert args.sample_peaks == 2
+    for bad in (["--mode-samples"],
+                ["--mode-samples", "--sample-param", "log_H2O"],
+                ["--mode-samples", "--sample-param", "log_H2O", "--sample-peaks", "0"]):
+        try:
+            plotmod.parse_args(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"{bad} should be rejected")
+
+    saved_fig = plotmod.save_fig
+    captured: list = []
+    plotmod.save_fig = lambda fig, base: captured.append((fig, base))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            plotmod.plot_corner({"a": bimodal, "b": single},
+                                tmp / "compare_corner")
+            plotmod.plot_mode_samples({"a": bimodal, "b": single},
+                                      tmp / "compare_samples",
+                                      param="log_H2O", count=20, peaks=2)
+    finally:
+        plotmod.save_fig = saved_fig
+
+    assert [base.name for _fig, base in captured] == [
+        "compare_corner", "compare_samples"]
+    corner_fig = captured[0][0]
+    assert len(corner_fig.axes) == 4, "2 parameters -> 2x2 corner grid"
+    assert not corner_fig.axes[1].axison, "the upper triangle is switched off"
+    samples_fig = captured[1][0]
+    assert len(samples_fig.axes) >= 2
+    assert any(ax.collections for ax in samples_fig.axes if ax.get_visible())
+    matplotlib.pyplot.close("all")
+
+
 def test_duplicate_run_names_drop_the_older_run():
     """Two runs with one name: the older one is deleted, so only the newest is
     plotted; --keep-old keeps both."""
