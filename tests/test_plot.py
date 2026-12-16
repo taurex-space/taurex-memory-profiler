@@ -670,10 +670,112 @@ def test_mode_spectra_uses_the_selected_peaks():
             plotmod._sample_spectra = saved_spectra
     assert [base.name for _fig, base in captured] == ["compare_samples"]
     fig = captured[0][0]
+    assert len(fig.axes) == 2, "spectrum panel + posterior row for one set"
     legend = fig.axes[0].get_legend().get_texts()
     assert any("peak 1" in text.get_text() for text in legend)
     assert any("peak 2" in text.get_text() for text in legend)
+    assert fig.axes[1].get_xlabel() == "log_H2O"
+    defaults = plotmod.parse_args(["--mode-samples", "--sample-param", "log_H2O",
+                                   "--sample-peaks", "2"])
+    assert defaults.sample_count == 50
     matplotlib.pyplot.close("all")
+
+
+def test_peaks_at_boundary_are_found():
+    """A peak piled up against the edge of the posterior is not missed."""
+    try:
+        import matplotlib  # noqa: F401
+        import numpy as np
+    except ImportError:
+        print("SKIP test_peaks_at_boundary_are_found (no deps)")
+        return
+    sys.path.insert(0, str(SRC))
+    from taurex_memory_profiler import plot as plotmod
+
+    rng = np.random.default_rng(2)
+    samples = np.concatenate([rng.normal(-4.0, 0.3, 500),
+                              np.clip(rng.normal(98.0, 0.3, 300), None, 99.0)])
+    weights = np.ones(samples.size)
+    positions, boundaries, regions = plotmod._find_peak_regions(samples, weights, 2)
+    assert len(positions) == 2, positions
+    assert positions[0] < 0.0 and positions[1] > 90.0, positions
+    assert len(boundaries) == 1
+    assert sum(len(region) for region in regions) == samples.size
+
+
+def test_run_colours_follow_a_shared_mapping():
+    """A run keeps the same colour in every figure, including a single-run corner."""
+    try:
+        import matplotlib
+        import numpy as np
+    except ImportError:
+        print("SKIP test_run_colours_follow_a_shared_mapping (no deps)")
+        return
+    matplotlib.use("Agg")
+    sys.path.insert(0, str(SRC))
+    from taurex_memory_profiler import plot as plotmod
+
+    blue, red = "#1f78b4", "#e31a1c"
+    mapping = {"original": blue, "jax_smc": red}
+    assert plotmod._runs({"original": {}, "jax_smc": {}}, mapping)[1] == [blue, red]
+    assert plotmod._runs({"jax_smc": {}}, mapping)[1] == [red]
+    model = {
+        "names": ["T"],
+        "latex": ["$T$"],
+        "tracedata": np.linspace(300.0, 400.0, 30).reshape(-1, 1),
+        "weights": np.ones(30),
+    }
+    captured: list = []
+    saved_fig = plotmod.save_fig
+    plotmod.save_fig = lambda fig, base: captured.append((fig, base))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            plotmod.plot_corner({"jax_smc": model}, Path(tmp) / "corner_jax_smc",
+                                colour_map=mapping)
+    finally:
+        plotmod.save_fig = saved_fig
+    assert captured[0][0].axes[0].lines[0].get_color() == red
+    matplotlib.pyplot.close("all")
+
+
+def test_broken_mpi_is_masked_for_tauRex():
+    """A mpi4py whose shared library fails to load looks absent to TauREx."""
+    try:
+        import matplotlib  # noqa: F401
+        import sys
+    except ImportError:
+        print("SKIP test_broken_mpi_is_masked_for_tauRex (no deps)")
+        return
+    sys.path.insert(0, str(SRC))
+    from taurex_memory_profiler import plot as plotmod
+
+    saved_modules = {key: sys.modules.get(key)
+                     for key in ("mpi4py", "mpi4py.MPI")}
+    saved_path = list(sys.path)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "mpi4py"
+            package.mkdir()
+            (package / "__init__.py").write_text("")
+            (package / "MPI.py").write_text(
+                'raise RuntimeError("cannot load MPI library")\n')
+            sys.path.insert(0, tmp)
+            for key in ("mpi4py", "mpi4py.MPI"):
+                sys.modules.pop(key, None)
+            plotmod._without_broken_mpi()
+            try:
+                from mpi4py import MPI  # noqa: F401
+            except ImportError:
+                pass
+            else:
+                raise AssertionError("broken mpi4py was not masked")
+    finally:
+        sys.path[:] = saved_path
+        for key, value in saved_modules.items():
+            if value is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = value
 
 
 def test_duplicate_run_names_drop_the_older_run():

@@ -77,7 +77,9 @@ DEFAULT_PROJECT_RANKS = 128
 BLUE, ORANGE, AQUA, BAND = "#2a78d6", "#eb6834", "#1baf7a", "#cde2fb"
 INK, INK2, MUTED, GRID, AXIS = "#0b0b0b", "#52514e", "#898781", "#e1e0d9", "#c3c2b7"
 OOM_RED = "#d62728"
-CYCLE = ("#2a78d6", "#eb6834", "#1baf7a", "#8c564b", "#9467bd", "#e377c2")
+# High-contrast order of the dark Paired colours: blue, red, green, orange,
+# purple, brown, so adjacent curves do not repeat a similar hue.
+CYCLE = ("#1f78b4", "#e31a1c", "#33a02c", "#ff7f00", "#6a3d9a", "#b15928")
 
 # Column names used by the different generations of CSVs
 RENAME = {
@@ -793,7 +795,8 @@ def plot_top(run: Run, n: int, base: Path):
     save_fig(fig, base)
 
 
-def plot_compare(runs: list[Run], base: Path, title: str | None = None):
+def plot_compare(runs: list[Run], base: Path, title: str | None = None,
+                 colour_map=None):
     """Overlay the total memory of several runs.
 
     A run without samples (for example one read from an sacct dump) is drawn as
@@ -804,7 +807,8 @@ def plot_compare(runs: list[Run], base: Path, title: str | None = None):
     summary = []
 
     for index, run in enumerate(runs):
-        color = CYCLE[index % len(CYCLE)]
+        color = (colour_map.get(run.label, CYCLE[index % len(CYCLE)])
+                 if colour_map else CYCLE[index % len(CYCLE)])
         values, minutes, kind = run_total(run)
         peak = None if values is None else float(np.max(values))
         if peak is None:
@@ -883,7 +887,7 @@ MODEL_AXES = {
 LINE_STYLES = ("-", "--", "-.", ":")
 # the dark half of the Paired colormap, which is what `taurex-plot` colours with
 PAIRED = plt.get_cmap("Paired")
-RUN_COLOURS = tuple(PAIRED(index) for index in (1, 3, 5, 7, 9, 11))
+RUN_COLOURS = tuple(PAIRED(index) for index in (1, 5, 3, 7, 9, 11))
 # the order `taurex-plot` lists them in, the largest contributor first
 SOURCE_ORDER = ("Absorption", "Rayleigh", "CIA", "Mie")
 
@@ -964,10 +968,16 @@ def run_input(run: Run) -> Path | None:
     return None
 
 
-def _runs(results: dict[str, dict]):
+def _runs(results: dict[str, dict], colour_map=None):
     """The run labels and the colour of each, in the order the runs are given."""
     labels = list(results)
-    return labels, [RUN_COLOURS[index % len(RUN_COLOURS)] for index in range(len(labels))]
+    colours = []
+    for index, label in enumerate(labels):
+        if colour_map and label in colour_map:
+            colours.append(colour_map[label])
+        else:
+            colours.append(RUN_COLOURS[index % len(RUN_COLOURS)])
+    return labels, colours
 
 
 def _run_title(fig, what: str, labels, size: float = 13.0) -> None:
@@ -1026,10 +1036,10 @@ def _wavelength_axis(ax, wlgrid):
     ax.set_xlabel(r"Wavelength ($\mu$m)")
 
 
-def plot_spectrum(results: dict[str, dict], base: Path):
+def plot_spectrum(results: dict[str, dict], base: Path, colour_map=None):
     """The observation once, and the model spectrum of every run on top of it."""
     first = next(iter(results.values()))
-    labels, colours = _runs(results)
+    labels, colours = _runs(results, colour_map)
     fig, ax = plt.subplots(figsize=(10.6, 7.0))
 
     if first.get("observed"):
@@ -1068,7 +1078,7 @@ def plot_contributions(results: dict[str, dict], base: Path):
                      key=lambda name: (SOURCE_ORDER.index(name)
                                        if name in SOURCE_ORDER else len(SOURCE_ORDER),
                                        name))
-    colours = [f"C{index}" for index in range(len(sources))]
+    colours = [CYCLE[index % len(CYCLE)] for index in range(len(sources))]
     for run_index, label in enumerate(labels):
         model = results[label]
         for index, name in enumerate(sources):
@@ -1092,9 +1102,9 @@ def plot_contributions(results: dict[str, dict], base: Path):
     save_fig(fig, base)
 
 
-def plot_tp_profile(results: dict[str, dict], base: Path):
+def plot_tp_profile(results: dict[str, dict], base: Path, colour_map=None):
     """Temperature against pressure, one line and one ±1σ band per run."""
-    labels, colours = _runs(results)
+    labels, colours = _runs(results, colour_map)
     fig, ax = plt.subplots(figsize=(5, 3.5))
     for label, colour in zip(labels, colours):
         model = results[label]
@@ -1124,7 +1134,7 @@ def plot_mixratios(results: dict[str, dict], base: Path):
     labels, _ = _runs(results)
     fig, ax = plt.subplots(figsize=(7, 7 / 1.618))
     gases = list(first["gases"])
-    colours = [PAIRED(index / max(len(gases), 1)) for index in range(len(gases))]
+    colours = [CYCLE[index % len(CYCLE)] for index in range(len(gases))]
     for run_index, label in enumerate(labels):
         model = results[label]
         pressure = model["pressure"]
@@ -1197,14 +1207,21 @@ def _weighted_quantile(samples, quantiles, weights=None):
 
 
 def _smooth_1d(values, sigma):
-    """Gaussian smoothing with a small numpy kernel (no scipy needed)."""
+    """Gaussian smoothing with a small numpy kernel (no scipy needed).
+
+    The ends are padded by repeating the edge bins, so a posterior peak that
+    piles up against a boundary is not suppressed by zero padding.
+    """
     if sigma is None or sigma <= 0:
         return np.asarray(values, dtype=float)
+    values = np.asarray(values, dtype=float)
     radius = max(1, int(np.ceil(3.0 * sigma)))
     grid = np.arange(-radius, radius + 1)
     kernel = np.exp(-0.5 * (grid / sigma) ** 2)
     kernel /= kernel.sum()
-    return np.convolve(values, kernel, mode="same")
+    padded = np.pad(values, radius, mode="edge")
+    smoothed = np.convolve(padded, kernel, mode="same")
+    return smoothed[radius:radius + values.size]
 
 
 def _smooth_2d(histogram, sigma):
@@ -1280,9 +1297,9 @@ def _corner_2d(ax, x, y, x_range, y_range, weights, color, bins, sigma,
     if fill:
         base = to_rgba(color)
         if fill_alpha is None:
-            alphas = np.linspace(0.15, 0.55, len(levels) + 1)
+            alphas = np.linspace(0.0, 0.55, len(levels) + 1)
         else:
-            alphas = np.full(len(levels) + 1, fill_alpha)
+            alphas = np.concatenate(([0.0], np.full(len(levels), fill_alpha)))
         fills = [(base[0], base[1], base[2], alpha) for alpha in alphas]
         ax.contourf(x_padded, y_padded, padded.T,
                     [0.0, *levels, histogram.max() * (1.0 + 1e-4)],
@@ -1293,7 +1310,7 @@ def _corner_2d(ax, x, y, x_range, y_range, weights, color, bins, sigma,
 
 
 def plot_corner(results: dict[str, dict], base: Path, params=None,
-                bins: int = 60, sigma: float = 1.5):
+                bins: int = 60, sigma: float = 1.5, colour_map=None):
     """Triangular corner plot of the fitted parameters, as taurex-plot draws it.
 
     The diagonal shows the weighted 1-D posterior of each parameter with the
@@ -1348,8 +1365,12 @@ def plot_corner(results: dict[str, dict], base: Path, params=None,
                         right=(side + plot_size) / size,
                         top=top_fraction, wspace=gap, hspace=gap)
     overlay = len(runs) > 1
-    colours = [RUN_COLOURS[index % len(RUN_COLOURS)]
-               for index in range(len(runs))]
+    colours = []
+    for index, (label, _samples, _weights) in enumerate(runs):
+        if colour_map and label in colour_map:
+            colours.append(colour_map[label])
+        else:
+            colours.append(RUN_COLOURS[index % len(RUN_COLOURS)])
     for row in range(count):
         for column in range(count):
             ax = axes[row][column]
@@ -1428,10 +1449,12 @@ def _find_peak_regions(samples, weights, peaks, bins=80, sigma=2.0):
                                   weights=mass, density=True)
     density = _smooth_1d(density, sigma)
     centres = 0.5 * (edges[1:] + edges[:-1])
-    maxima = [(density[index], centres[index])
-              for index in range(1, len(density) - 1)
-              if density[index] > density[index - 1]
-              and density[index] >= density[index + 1]]
+    maxima = []
+    for index in range(len(density)):
+        previous = density[index - 1] if index > 0 else -np.inf
+        following = density[index + 1] if index + 1 < len(density) else -np.inf
+        if density[index] > previous and density[index] >= following:
+            maxima.append((density[index], centres[index]))
     maxima.sort(reverse=True)
     span = high - low
     chosen = []
@@ -1530,7 +1553,8 @@ def _prepare_mode_samples(results: dict[str, dict], param: str, count: int,
 
 
 def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
-                      count: int = 30, peaks: int = 2, seed=0, bins: int = 80):
+                      count: int = 50, peaks: int = 2, seed=0, bins: int = 80,
+                      colour_map=None):
     """Plot equal samples from the peaks of `param` for every run.
 
     This is the parameter-vector view of the selected samples; the
@@ -1547,7 +1571,9 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
     fig, axes = plt.subplots(rows, columns, figsize=(4.0 * columns, 3.2 * rows),
                              squeeze=False)
     labels = [label for label, _model, _column in models]
-    colours = [RUN_COLOURS[index % len(RUN_COLOURS)] for index in range(len(models))]
+    colours = [colour_map.get(label, RUN_COLOURS[index % len(RUN_COLOURS)])
+               if colour_map else RUN_COLOURS[index % len(RUN_COLOURS)]
+               for index, label in enumerate(labels)]
     for index, name in enumerate(names):
         ax = axes[index // columns][index % columns]
         for run_index, (label, model, _column) in enumerate(models):
@@ -1604,6 +1630,26 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
     save_fig(fig, base)
 
 
+def _without_broken_mpi() -> None:
+    """Make an unusable mpi4py look absent to TauREx.
+
+    In a login shell mpi4py may be installed while its shared library is not
+    on LD_LIBRARY_PATH.  ``import mpi4py`` then raises RuntimeError, but
+    TauREx only catches ImportError and can leave a singleton half-initialised.
+    Masking the module makes TauREx's optional-MPI branches treat it as
+    unavailable, which is what this single-process analysis wants.
+    """
+    import sys
+
+    try:
+        from mpi4py import MPI  # noqa: F401
+    except Exception:
+        # mpi4py can import its top-level package while its compiled MPI
+        # extension fails to load libmpi only when MPI itself is requested.
+        sys.modules["mpi4py"] = None
+        sys.modules["mpi4py.MPI"] = None
+
+
 def _parfile_global(parfile: Path | None) -> dict[str, str]:
     """Read the `[Global]` key-value pairs of a TauREx parfile."""
     if parfile is None or not Path(parfile).is_file():
@@ -1650,6 +1696,7 @@ def _resolve_sample_inputs(parfile: Path | None, xsec_path=None, cia_path=None):
 
 def _output_observation(output: Path):
     """The observation and its binner, rebuilt from the Output/Observed group."""
+    _without_broken_mpi()
     import h5py
     from taurex.data.spectrum import ArraySpectrum
     from taurex.util import wnwidth_to_wlwidth
@@ -1676,6 +1723,7 @@ def _output_observation(output: Path):
 def _sample_spectra(output: Path, fit_names, rows, xsec_path: Path, cia_path: Path,
                     observation, binner):
     """Compute the binned model spectrum of each parameter row with TauREx."""
+    _without_broken_mpi()
     from taurex.cache import CIACache
     from taurex.cache import OpacityCache
     from taurex.util.hdf5 import taurex_hdf5_to_model
@@ -1705,18 +1753,38 @@ def _sample_spectra(output: Path, fit_names, rows, xsec_path: Path, cia_path: Pa
     return np.asarray(spectra)
 
 
+def _peak_colours(colour, count):
+    """Lightness variants of a run colour, one per peak of that run."""
+    base = to_rgba(colour)[:3]
+    shades = (0.0, 0.45, 0.25, 0.60, 0.15, 0.70)
+    return [
+        tuple(channel + (1.0 - channel) * shades[index % len(shades)]
+              for channel in base)
+        for index in range(count)
+    ]
+
+
 def plot_mode_spectra(results: dict[str, dict], outputs: dict[str, Path], base: Path,
-                      param: str, count: int = 30, peaks: int = 2,
+                      param: str, count: int = 50, peaks: int = 2,
                       parfiles: dict[str, Path | None] | None = None,
                       xsec_path=None, cia_path=None, seed: int = 0,
-                      bins: int = 80):
+                      bins: int = 80, colour_map=None):
     """Plot full model spectra of equal samples from the peaks of `param`."""
+    _without_broken_mpi()
     prepared = _prepare_mode_samples(results, param, count, peaks, seed, bins)
     if prepared is None:
         return
-    first, param_name, models, groups, _analyses = prepared
+    first, param_name, models, groups, analyses = prepared
+    if colour_map:
+        run_colours = {
+            label: colour_map.get(label, RUN_COLOURS[index % len(RUN_COLOURS)])
+            for index, (label, _model, _column) in enumerate(models)}
+    else:
+        run_colours = {
+            label: RUN_COLOURS[index % len(RUN_COLOURS)]
+            for index, (label, _model, _column) in enumerate(models)}
     panels = []
-    for label, model, _column in models:
+    for label, model, column in models:
         output = (outputs or {}).get(label)
         if output is None:
             print(f"  no sample spectra for {label}: its output file is unknown")
@@ -1760,44 +1828,102 @@ def plot_mode_spectra(results: dict[str, dict], outputs: dict[str, Path], base: 
         except Exception as error:  # noqa: BLE001 - report which run/peaks failed
             print(f"  no sample spectra for {label}: {error}")
             continue
-        panels.append((label, observation, peak_spectra))
+        panels.append({
+            "label": label,
+            "observation": observation,
+            "peak_spectra": peak_spectra,
+            "analysis": analyses[label],
+            "samples": model["tracedata"][:, column],
+            "weights": model["weights"],
+            "colour": run_colours[label],
+        })
     if not panels:
         print("  no sample spectra plotted")
         return
 
     panel_count = len(panels)
-    fig, axes = plt.subplots(1, panel_count, figsize=(5.6 * panel_count, 4.6),
-                             squeeze=False)
-    for panel_index, (label, observation, peak_spectra) in enumerate(panels):
-        ax = axes[0][panel_index]
+    labels = [panel["label"] for panel in panels]
+    fig, axes = plt.subplots(
+        2, panel_count, figsize=(5.6 * panel_count, 7.2), squeeze=False,
+        gridspec_kw={"height_ratios": [4.6, 2.6]})
+    for column, panel in enumerate(panels):
+        ax = axes[0][column]
+        label = panel["label"]
+        colour = panel["colour"]
+        observation = panel["observation"]
         wlgrid = observation.wavelengthGrid
         _observed(ax, {"wlgrid": wlgrid, "spectrum": observation.spectrum,
                        "errorbars": observation.errorBar})
-        for peak_index, spectra in enumerate(peak_spectra):
-            colour = CYCLE[peak_index % len(CYCLE)]
+        peak_colours = _peak_colours(colour, peaks)
+        for peak_index in range(peaks):
+            spectra = panel["peak_spectra"][peak_index]
+            peak_colour = peak_colours[peak_index]
+            line_style = LINE_STYLES[peak_index % len(LINE_STYLES)]
             if len(spectra):
-                for sample in spectra:
-                    good = sample > 0
-                    ax.plot(wlgrid[good], sample[good], color=colour,
-                            alpha=0.25, lw=0.7)
                 mean = np.mean(spectra, axis=0)
                 good = mean > 0
-                ax.plot(wlgrid[good], mean[good], color=colour, lw=2.0,
+                ax.plot(wlgrid[good], mean[good], color=peak_colour,
+                        ls=line_style, lw=2.0,
                         label=f"peak {peak_index + 1} (n={len(spectra)})")
             else:
-                ax.plot([], [], color=colour, lw=2.0,
+                ax.plot([], [], color=peak_colour, ls=line_style, lw=2.0,
                         label=f"peak {peak_index + 1} (n=0)")
         _wavelength_axis(ax, wlgrid)
         ax.set_ylabel(MODEL_AXES.get(first["model"], ""))
-        ax.set_title(label, fontsize=12)
-        ax.legend(loc="best", frameon=False, prop={"size": 9})
-    _run_title(fig, f"{param_name} sample spectra",
-               [label for label, _obs, _spectra in panels])
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+        ax.set_title(f"{label} — {param_name} peaks", fontsize=11, color=colour)
+        ax.legend(loc="best", frameon=False, prop={"size": 8})
+    limits = [axes[0][column].get_ylim() for column in range(panel_count)]
+    low_y = min(limit[0] for limit in limits)
+    high_y = max(limit[1] for limit in limits)
+    for column in range(panel_count):
+        axes[0][column].set_ylim(low_y, high_y)
+
+    bottom_axes = axes[1]
+    for column, panel in enumerate(panels):
+        ax = bottom_axes[column]
+        label = panel["label"]
+        colour = panel["colour"]
+        samples = panel["samples"]
+        weights = panel["weights"]
+        low, high = _weighted_range(samples, weights, limits=(0.001, 0.999))
+        pad = 0.05 * (high - low)
+        low, high = low - pad, high + pad
+        density, edges = np.histogram(samples, bins=100, range=(low, high),
+                                      weights=weights, density=True)
+        density = _smooth_1d(density, 2.0)
+        centres = 0.5 * (edges[1:] + edges[:-1])
+        ax.fill_between(centres, 0.0, density, color=colour, alpha=0.12, lw=0)
+        ax.plot(centres, density, color=colour, lw=1.5)
+        positions, boundaries, _regions = panel["analysis"]
+        peak_colours = _peak_colours(colour, peaks)
+        region_edges = [-np.inf] + list(boundaries) + [np.inf]
+        for index, position in enumerate(positions):
+            peak_colour = peak_colours[index]
+            line_style = LINE_STYLES[index % len(LINE_STYLES)]
+            left = max(region_edges[index], low)
+            right = min(region_edges[index + 1], high)
+            if right > left:
+                ax.axvspan(left, right, color=peak_colour, alpha=0.16, lw=0)
+            ax.axvline(position, color=peak_colour, ls=line_style, lw=1.2,
+                       alpha=0.95)
+            ax.annotate(f"peak {index + 1}\n{position:.2g}",
+                        (position, density.max() * (0.85 - 0.18 * (index % 2))),
+                        ha="center", va="bottom", fontsize=8, color=peak_colour)
+        for boundary in boundaries:
+            ax.axvline(boundary, color=colour, ls=":", lw=0.8, alpha=0.6)
+        ax.set_xlim(low, high)
+        ax.set_xlabel(param_name)
+        if column == 0:
+            ax.set_ylabel("density")
+        ax.set_yticks([])
+        ax.set_title(f"{label} — {param_name} peaks",
+                     fontsize=11, color=colour)
+    _run_title(fig, f"{param_name} sample spectra", labels)
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
     save_fig(fig, base)
 
 
-def plot_posteriors(results: dict[str, dict], base: Path):
+def plot_posteriors(results: dict[str, dict], base: Path, colour_map=None):
     """The sampled posterior of every fitted parameter, one step per run."""
     with_samples = {label: model for label, model in results.items()
                     if "tracedata" in model}
@@ -1805,7 +1931,7 @@ def plot_posteriors(results: dict[str, dict], base: Path):
         print("  no posterior plotted: the outputs carry no tracedata")
         return
     first = next(iter(with_samples.values()))
-    labels, colours = _runs(with_samples)
+    labels, colours = _runs(with_samples, colour_map)
     names, latex = first["names"], first["latex"] or first["names"]
     columns = 4
     rows = int(np.ceil(len(names) / columns))
@@ -1873,8 +1999,8 @@ def compare_results(runs: list[Run], out_root: Path,
                     explicit: dict[str | None, Path] | None = None,
                     corner: bool = False, corner_params=None,
                     mode_samples: bool = False, sample_param=None,
-                    sample_count: int = 30, sample_peaks: int | None = 2,
-                    xsec_path=None, cia_path=None):
+                    sample_count: int = 50, sample_peaks: int | None = 2,
+                    xsec_path=None, cia_path=None, colour_map=None):
     """Read every run's results and write one comparison figure per quantity."""
     explicit = explicit or {}
     results: dict[str, dict] = {}
@@ -1909,20 +2035,28 @@ def compare_results(runs: list[Run], out_root: Path,
         print("  no results figures: fewer than two runs have a finished output")
         return
     stem = "_vs_".join(safe(label) for label in results)
+    run_colours = {}
+    for index, label in enumerate(results):
+        if colour_map and label in colour_map:
+            run_colours[label] = colour_map[label]
+        else:
+            run_colours[label] = RUN_COLOURS[index % len(RUN_COLOURS)]
     if len(results) >= 2:
-        for name, plot in (("spectra", plot_spectrum),
-                           ("contributions", plot_contributions),
-                           ("tp_profiles", plot_tp_profile),
-                           ("mixratios", plot_mixratios),
-                           ("posteriors", plot_posteriors)):
-            plot(results, out_root / f"compare_{name}_{stem}")
+        plot_spectrum(results, out_root / f"compare_spectra_{stem}",
+                      colour_map=run_colours)
+        plot_contributions(results, out_root / f"compare_contributions_{stem}")
+        plot_tp_profile(results, out_root / f"compare_tp_profiles_{stem}",
+                        colour_map=run_colours)
+        plot_mixratios(results, out_root / f"compare_mixratios_{stem}")
+        plot_posteriors(results, out_root / f"compare_posteriors_{stem}",
+                        colour_map=run_colours)
     if corner:
         for label, result in results.items():
             plot_corner({label: result}, out_root / f"corner_{safe(label)}",
-                        params=corner_params)
+                        params=corner_params, colour_map=run_colours)
         if len(results) > 1:
             plot_corner(results, out_root / f"compare_corner_{stem}",
-                        params=corner_params)
+                        params=corner_params, colour_map=run_colours)
     if mode_samples:
         if not sample_param:
             raise ValueError("--mode-samples requires --sample-param")
@@ -1932,7 +2066,8 @@ def compare_results(runs: list[Run], out_root: Path,
                           out_root / f"compare_samples_{safe(sample_param)}_{stem}",
                           param=sample_param, count=sample_count,
                           peaks=sample_peaks, parfiles=parfiles,
-                          xsec_path=xsec_path, cia_path=cia_path)
+                          xsec_path=xsec_path, cia_path=cia_path,
+                          colour_map=run_colours)
 
 
 def print_summary(run: Run, limit_gb: float, project_ranks: int):
@@ -2001,7 +2136,8 @@ def print_timing(run: Run):
         print(f"    py-spy CPU samples: {timing['spy_samples']}")
 
 
-def plot_peaks(runs: list[Run], base: Path, title: str | None = None):
+def plot_peaks(runs: list[Run], base: Path, title: str | None = None,
+               colour_map=None):
     """Bar chart of the peak memory, for runs that have no time series."""
     labels, values, colors = [], [], []
     for index, run in enumerate(runs):
@@ -2010,7 +2146,8 @@ def plot_peaks(runs: list[Run], base: Path, title: str | None = None):
             continue
         labels.append(run.label)
         values.append(peak)
-        colors.append(CYCLE[index % len(CYCLE)])
+        colors.append(colour_map.get(run.label, CYCLE[index % len(CYCLE)])
+                      if colour_map else CYCLE[index % len(CYCLE)])
     if not labels:
         return
 
@@ -2167,8 +2304,8 @@ def parse_args(argv=None):
     parser.add_argument("--sample-param", default=None, metavar="NAME",
                         help="fitted parameter whose peaks split the samples "
                              "(required with --mode-samples)")
-    parser.add_argument("--sample-count", type=int, default=30, metavar="N",
-                        help="number of samples to draw per peak and run [30]")
+    parser.add_argument("--sample-count", type=int, default=50, metavar="N",
+                        help="number of samples to draw per peak and run [50]")
     parser.add_argument("--sample-peaks", type=int, default=None, metavar="N",
                         help="number of peaks of --sample-param to define; the same "
                              "number of samples is drawn from each "
@@ -2392,6 +2529,10 @@ def main(argv=None):
     for run in runs:
         print_summary(run, args.limit_gb, args.project_ranks)
 
+    # One colour per run label, shared by every comparison figure in this call.
+    colour_map = {run.label: RUN_COLOURS[index % len(RUN_COLOURS)]
+                  for index, run in enumerate(runs)}
+
     # The results are compared the way a retrieval is read: the TauREx plotter
     # draws each output and the pages are put side by side.
     explicit = {}
@@ -2405,7 +2546,8 @@ def main(argv=None):
                         sample_param=args.sample_param,
                         sample_count=args.sample_count,
                         sample_peaks=args.sample_peaks,
-                        xsec_path=args.xsec_path, cia_path=args.cia_path)
+                        xsec_path=args.xsec_path, cia_path=args.cia_path,
+                        colour_map=colour_map)
 
     # --compare also draws each run on its own, so the runs are readable one by
     # one before they are overlaid.
@@ -2423,9 +2565,10 @@ def main(argv=None):
 
     if len(runs) > 1:
         base = out_root / ("compare_" + "_vs_".join(safe(r.label) for r in runs))
-        plot_compare(runs, base, title=args.title)
+        plot_compare(runs, base, title=args.title, colour_map=colour_map)
     elif not has_series(runs[0]):
-        plot_peaks(runs, out_root / f"memory_{safe(runs[0].label)}_peak")
+        plot_peaks(runs, out_root / f"memory_{safe(runs[0].label)}_peak",
+                   colour_map=colour_map)
 
     if args.report:
         report_path = Path(args.report)
