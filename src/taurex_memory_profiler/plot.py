@@ -944,6 +944,26 @@ def read_result(path: Path) -> dict | None:
     return result
 
 
+def run_input(run: Run) -> Path | None:
+    """The input parfile after ``-i``/``--input`` in the command of the run."""
+    parts = shlex.split(run.meta.get("command", ""))
+    name = None
+    for index, part in enumerate(parts):
+        if part in ("-i", "--input") and index + 1 < len(parts):
+            name = parts[index + 1]
+        elif part.startswith("--input="):
+            name = part.split("=", 1)[1]
+    if not name:
+        return None
+    want = Path(name).expanduser()
+    base = Path(run.source).expanduser()
+    base = base if base.is_dir() else base.parent
+    for root in (base, base.parent, Path.cwd()):
+        if (root / want).is_file():
+            return root / want
+    return None
+
+
 def _runs(results: dict[str, dict]):
     """The run labels and the colour of each, in the order the runs are given."""
     labels = list(results)
@@ -1457,26 +1477,20 @@ def _draw_weighted_samples(indices, weights, count, rng):
                       p=probabilities / probabilities.sum())
 
 
-def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
-                      count: int = 30, peaks: int = 2, seed=0, bins: int = 80):
-    """Plot equal samples from the peaks of `param` for every run.
-
-    Up to `peaks` separated peaks of the weighted 1-D posterior of `param` are
-    located per run and split at the valleys between them. Up to `count`
-    weighted samples are drawn from every peak region, so each peak contributes
-    the same number of samples regardless of its posterior mass.
-    """
+def _prepare_mode_samples(results: dict[str, dict], param: str, count: int,
+                          peaks: int, seed: int, bins: int):
+    """Select equal numbers of posterior samples from the peaks of `param`."""
     with_samples = {label: model for label, model in results.items()
                     if "tracedata" in model and model.get("names")}
     if not with_samples:
         print("  no mode samples plotted: the outputs carry no tracedata")
-        return
+        return None
     first = next(iter(with_samples.values()))
     try:
         param_name = _resolve_parameter(param, first["names"])
     except ValueError as error:
         print(f"  no mode samples plotted: {error}")
-        return
+        return None
     peaks = int(peaks)
     if peaks < 1:
         raise ValueError("peaks must be at least 1")
@@ -1487,7 +1501,7 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
             continue
         models.append((label, model, model["names"].index(param_name)))
     if not models:
-        return
+        return None
     print(f"  mode samples: {param_name}, {peaks} peak(s), "
           f"up to {count} samples per peak and run")
     rng = np.random.default_rng(seed)
@@ -1512,7 +1526,20 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
                     for region in regions]
         selected += [np.array([], dtype=int) for _ in range(peaks - len(selected))]
         groups[label] = selected
+    return first, param_name, models, groups, analyses
 
+
+def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
+                      count: int = 30, peaks: int = 2, seed=0, bins: int = 80):
+    """Plot equal samples from the peaks of `param` for every run.
+
+    This is the parameter-vector view of the selected samples; the
+    `--mode-samples` option draws the full model spectra instead.
+    """
+    prepared = _prepare_mode_samples(results, param, count, peaks, seed, bins)
+    if prepared is None:
+        return
+    first, param_name, models, groups, analyses = prepared
     names = first["names"]
     latex = first.get("latex") or []
     columns = 4
@@ -1534,7 +1561,7 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
                 if len(chosen) == 0:
                     continue
                 y = values[chosen]
-                jitter = rng.uniform(-0.12, 0.12, size=len(y))
+                jitter = np.random.default_rng(0).uniform(-0.12, 0.12, size=len(y))
                 ax.scatter(base_x + peak_index + jitter, y, s=12, alpha=0.65,
                            color=colours[run_index], edgecolors="none")
             if name == param_name:
@@ -1574,6 +1601,199 @@ def plot_mode_samples(results: dict[str, dict], base: Path, param: str,
         fig.legend(handles=handles, loc="upper right", frameon=False, prop={"size": 11})
     _run_title(fig, f"Posterior samples by {param_name} peak", labels)
     fig.tight_layout(rect=(0, 0, 1, 0.97))
+    save_fig(fig, base)
+
+
+def _parfile_global(parfile: Path | None) -> dict[str, str]:
+    """Read the `[Global]` key-value pairs of a TauREx parfile."""
+    if parfile is None or not Path(parfile).is_file():
+        return {}
+    values = {}
+    in_global = False
+    for raw in Path(parfile).read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_global = line[1:-1].strip().lower() == "global"
+            continue
+        if in_global and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def _resolve_sample_inputs(parfile: Path | None, xsec_path=None, cia_path=None):
+    """The cross-section and CIA directories for a run's model."""
+    globals_ = _parfile_global(parfile)
+    if parfile is not None:
+        base = Path(parfile).expanduser().parent
+    else:
+        base = Path.cwd()
+
+    def resolve(override, key):
+        if override is not None:
+            path = Path(override).expanduser()
+            if not path.is_absolute():
+                path = Path.cwd() / path
+        else:
+            raw = globals_.get(key)
+            if not raw:
+                return None
+            path = Path(raw).expanduser()
+            if not path.is_absolute():
+                path = base / path
+        return path.resolve()
+
+    return resolve(xsec_path, "xsec_path"), resolve(cia_path, "cia_path")
+
+
+def _output_observation(output: Path):
+    """The observation and its binner, rebuilt from the Output/Observed group."""
+    import h5py
+    from taurex.data.spectrum import ArraySpectrum
+    from taurex.util import wnwidth_to_wlwidth
+
+    with h5py.File(output, "r") as handle:
+        if "Observed" not in handle:
+            return None, None
+        observed = handle["Observed"]
+        if not all(key in observed for key in ("wlgrid", "spectrum", "errorbars")):
+            return None, None
+        wlgrid = observed["wlgrid"][()]
+        spectrum = observed["spectrum"][()]
+        errorbars = observed["errorbars"][()]
+        data = np.column_stack([wlgrid, spectrum, errorbars])
+        if "binwidths" in observed:
+            binwidths = observed["binwidths"][()]
+            if binwidths.shape == wlgrid.shape:
+                data = np.column_stack(
+                    [data, wnwidth_to_wlwidth(10000.0 / wlgrid, binwidths)])
+    observation = ArraySpectrum(data)
+    return observation, observation.create_binner()
+
+
+def _sample_spectra(output: Path, fit_names, rows, xsec_path: Path, cia_path: Path,
+                    observation, binner):
+    """Compute the binned model spectrum of each parameter row with TauREx."""
+    from taurex.cache import CIACache
+    from taurex.cache import OpacityCache
+    from taurex.util.hdf5 import taurex_hdf5_to_model
+
+    OpacityCache().set_opacity_path(str(xsec_path))
+    CIACache().set_cia_path(str(cia_path))
+    model = taurex_hdf5_to_model(output)
+    model.collect_fitting_parameters()
+    model.build()
+    fit_params = model.fittingParameters
+    wngrid = observation.wavenumberGrid
+    spectra = []
+    for row in rows:
+        for fit_name, value in zip(fit_names, row):
+            if fit_name.startswith("log_"):
+                base = fit_name[4:]
+                physical = 10.0 ** float(value)
+            else:
+                base = fit_name
+                physical = float(value)
+            if base not in fit_params:
+                raise KeyError(f"model has no fitting parameter '{base}'")
+            fit_params[base][3](physical)
+        result = model.model(wngrid=wngrid)
+        spectra.append(np.asarray(binner.bindown(result[0], result[1])[1],
+                                  dtype=float))
+    return np.asarray(spectra)
+
+
+def plot_mode_spectra(results: dict[str, dict], outputs: dict[str, Path], base: Path,
+                      param: str, count: int = 30, peaks: int = 2,
+                      parfiles: dict[str, Path | None] | None = None,
+                      xsec_path=None, cia_path=None, seed: int = 0,
+                      bins: int = 80):
+    """Plot full model spectra of equal samples from the peaks of `param`."""
+    prepared = _prepare_mode_samples(results, param, count, peaks, seed, bins)
+    if prepared is None:
+        return
+    first, param_name, models, groups, _analyses = prepared
+    panels = []
+    for label, model, _column in models:
+        output = (outputs or {}).get(label)
+        if output is None:
+            print(f"  no sample spectra for {label}: its output file is unknown")
+            continue
+        output = Path(output).expanduser()
+        parfile = (parfiles or {}).get(label)
+        xsec, cia = _resolve_sample_inputs(parfile, xsec_path, cia_path)
+        if xsec is None or cia is None:
+            print(f"  no sample spectra for {label}: no xsec_path/cia_path in the "
+                  "parfile; pass --xsec-path and --cia-path")
+            continue
+        if not xsec.is_dir():
+            print(f"  no sample spectra for {label}: xsec_path {xsec} is not a directory")
+            continue
+        if not cia.is_dir():
+            print(f"  no sample spectra for {label}: cia_path {cia} is not a directory")
+            continue
+        try:
+            from taurex.util.hdf5 import taurex_hdf5_to_model  # noqa: F401
+        except ImportError:
+            print("  no sample spectra plotted: tauREx is not importable")
+            return
+        try:
+            observation, binner = _output_observation(output)
+            if observation is None:
+                print(f"  no sample spectra for {label}: output has no Observed group")
+                continue
+            peak_spectra = []
+            for peak_index in range(peaks):
+                chosen = groups[label][peak_index]
+                if len(chosen) == 0:
+                    peak_spectra.append(
+                        np.empty((0, observation.wavelengthGrid.size)))
+                    continue
+                rows = model["tracedata"][chosen]
+                print(f"    {label}: computing {len(rows)} spectra "
+                      f"for peak {peak_index + 1}")
+                peak_spectra.append(
+                    _sample_spectra(output, model["names"], rows, xsec, cia,
+                                    observation, binner))
+        except Exception as error:  # noqa: BLE001 - report which run/peaks failed
+            print(f"  no sample spectra for {label}: {error}")
+            continue
+        panels.append((label, observation, peak_spectra))
+    if not panels:
+        print("  no sample spectra plotted")
+        return
+
+    panel_count = len(panels)
+    fig, axes = plt.subplots(1, panel_count, figsize=(5.6 * panel_count, 4.6),
+                             squeeze=False)
+    for panel_index, (label, observation, peak_spectra) in enumerate(panels):
+        ax = axes[0][panel_index]
+        wlgrid = observation.wavelengthGrid
+        _observed(ax, {"wlgrid": wlgrid, "spectrum": observation.spectrum,
+                       "errorbars": observation.errorBar})
+        for peak_index, spectra in enumerate(peak_spectra):
+            colour = CYCLE[peak_index % len(CYCLE)]
+            if len(spectra):
+                for sample in spectra:
+                    good = sample > 0
+                    ax.plot(wlgrid[good], sample[good], color=colour,
+                            alpha=0.25, lw=0.7)
+                mean = np.mean(spectra, axis=0)
+                good = mean > 0
+                ax.plot(wlgrid[good], mean[good], color=colour, lw=2.0,
+                        label=f"peak {peak_index + 1} (n={len(spectra)})")
+            else:
+                ax.plot([], [], color=colour, lw=2.0,
+                        label=f"peak {peak_index + 1} (n=0)")
+        _wavelength_axis(ax, wlgrid)
+        ax.set_ylabel(MODEL_AXES.get(first["model"], ""))
+        ax.set_title(label, fontsize=12)
+        ax.legend(loc="best", frameon=False, prop={"size": 9})
+    _run_title(fig, f"{param_name} sample spectra",
+               [label for label, _obs, _spectra in panels])
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
     save_fig(fig, base)
 
 
@@ -1653,10 +1873,13 @@ def compare_results(runs: list[Run], out_root: Path,
                     explicit: dict[str | None, Path] | None = None,
                     corner: bool = False, corner_params=None,
                     mode_samples: bool = False, sample_param=None,
-                    sample_count: int = 30, sample_peaks: int | None = 2):
+                    sample_count: int = 30, sample_peaks: int | None = 2,
+                    xsec_path=None, cia_path=None):
     """Read every run's results and write one comparison figure per quantity."""
     explicit = explicit or {}
     results: dict[str, dict] = {}
+    outputs: dict[str, Path] = {}
+    parfiles: dict[str, Path | None] = {}
     for run in runs:
         output = explicit.get(run.label) or explicit.get(None) or run_output(run)
         if output is None:
@@ -1680,6 +1903,8 @@ def compare_results(runs: list[Run], out_root: Path,
                   "point at the finished output with --output)")
             continue
         results[run.label] = result
+        outputs[run.label] = Path(output)
+        parfiles[run.label] = run_input(run)
     if len(results) < 2 and not (corner or mode_samples):
         print("  no results figures: fewer than two runs have a finished output")
         return
@@ -1703,10 +1928,11 @@ def compare_results(runs: list[Run], out_root: Path,
             raise ValueError("--mode-samples requires --sample-param")
         if sample_peaks is None:
             raise ValueError("--mode-samples requires --sample-peaks")
-        plot_mode_samples(results,
+        plot_mode_spectra(results, outputs,
                           out_root / f"compare_samples_{safe(sample_param)}_{stem}",
                           param=sample_param, count=sample_count,
-                          peaks=sample_peaks)
+                          peaks=sample_peaks, parfiles=parfiles,
+                          xsec_path=xsec_path, cia_path=cia_path)
 
 
 def print_summary(run: Run, limit_gb: float, project_ranks: int):
@@ -1947,6 +2173,12 @@ def parse_args(argv=None):
                         help="number of peaks of --sample-param to define; the same "
                              "number of samples is drawn from each "
                              "(required with --mode-samples)")
+    parser.add_argument("--xsec-path", default=None, metavar="DIR",
+                        help="cross-section directory for --mode-samples "
+                             "[xsec_path of each run's parfile]")
+    parser.add_argument("--cia-path", default=None, metavar="DIR",
+                        help="CIA directory for --mode-samples "
+                             "[cia_path of each run's parfile]")
     parser.add_argument("--report", default=None, metavar="PATH",
                         help="also write a short markdown report of peaks and timings")
     parser.add_argument("--killed", dest="killed", action="store_true", default=None,
@@ -2172,7 +2404,8 @@ def main(argv=None):
                         mode_samples=args.mode_samples,
                         sample_param=args.sample_param,
                         sample_count=args.sample_count,
-                        sample_peaks=args.sample_peaks)
+                        sample_peaks=args.sample_peaks,
+                        xsec_path=args.xsec_path, cia_path=args.cia_path)
 
     # --compare also draws each run on its own, so the runs are readable one by
     # one before they are overlaid.

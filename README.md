@@ -227,10 +227,12 @@ job unless `--job` or `--select` is given.
 | `--no-results` | do not draw the results of the compared runs |
 | `--corner` | also draw a taurex-plot-style triangular corner plot of the fitted parameters, one per run and one overlay |
 | `--corner-params NAME ...` | fitted parameters shown in the corner plot [all] |
-| `--mode-samples` | draw posterior samples from the peaks of `--sample-param`, grouped by run |
+| `--mode-samples` | draw full model spectra for posterior samples from the peaks of `--sample-param`, grouped by run |
 | `--sample-param NAME` | fitted parameter whose peaks split the sample groups (required with `--mode-samples`) |
 | `--sample-peaks N` | number of peaks to define in `--sample-param`; the same number of samples is drawn from each (required with `--mode-samples`) |
 | `--sample-count N` | samples drawn per peak and run [30] |
+| `--xsec-path DIR` | cross-section directory for `--mode-samples` [the `xsec_path` of each run's parfile] |
+| `--cia-path DIR` | CIA directory for `--mode-samples` [the `cia_path` of each run's parfile] |
 | `--output-dir DIR` | where to write the figures |
 | `--killed` / `--not-killed` | force the OOM marker instead of auto-detecting it |
 | `--delete-old` / `--keep-old` | what to do when several runs share a name: delete the older ones (**the default**), or keep them |
@@ -261,7 +263,7 @@ the runs come from several directories, or wherever `--output-dir` points:
 * `memory_<label>_peak.png` — bar chart of the peak, for runs that only have an
   `sacct` dump.
 * `corner_<label>.png`, `compare_corner_<a>_vs_...png` — optional triangular corner plot of the fitted parameters (`--corner`).
-* `compare_samples_<param>_<a>_vs_...png` — optional posterior samples from the peaks of `<param>` (`--mode-samples`).
+* `compare_samples_<param>_<a>_vs_...png` — optional full model spectra of posterior samples from the peaks of `<param>` (`--mode-samples`).
 * `memory_<label>_per_node.png`, `memory_<label>_top<N>.png` — optional breakdowns.
 
 Typical output, comparing two 2-node runs of 256 ranks:
@@ -409,7 +411,7 @@ one curve per run:
 Two optional analyses probe the posterior in more detail:
 
 * `--corner` writes `corner_<label>.png` per run and `compare_corner_*.png` overlaying them, in the `taurex-plot` corner style: weighted 1-D histograms with their 16/50/84 percentiles on the diagonal and filled 2-D contours below.
-* `--mode-samples` requires `--sample-param` and `--sample-peaks N`: it finds up to N separated peaks in the weighted 1-D posterior of that parameter for each run, splits adjacent peaks at the valley between them, and draws `--sample-count` (default 30) weighted samples from every peak and run, so every peak contributes the same number of samples. The figure shows the selected samples across every fitted parameter, so a multimodal abundance can be checked against the correlated parameters of both runs; the terminal prints the detected peaks, their boundaries and each peak's posterior mass. The HDF5 outputs store the posterior sample vectors, not per-sample spectra, so the figure plots those parameter samples.
+* `--mode-samples` requires `--sample-param` and `--sample-peaks N`: it finds up to N separated peaks in the weighted 1-D posterior of that parameter for each run, splits adjacent peaks at the valley between them, and draws `--sample-count` (default 30) weighted samples from every peak and run, so every peak contributes the same number of samples. It then rebuilds each run's TauREx model from its output HDF5 and computes the binned model spectrum of every selected parameter vector, using the `xsec_path` and `cia_path` of the run's parfile (or `--xsec-path`/`--cia-path`). The figure shows the observed spectrum with the individual sample spectra (thin lines) and their mean (bold line) per peak, in one panel per run; the terminal prints the detected peaks, their boundaries, each peak's posterior mass and the number of spectra computed. This needs TauREx importable and the retrieval inputs present. The HDF5 outputs store the posterior sample vectors, not per-sample spectra.
 
 The figures keep the `taurex-plot` style — same sizes, axis labels, scales, the
 `Paired` colours, the ±1σ/±2σ spectrum bands and the same legend placement — so a

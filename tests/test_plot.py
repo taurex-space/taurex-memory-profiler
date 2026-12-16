@@ -572,10 +572,12 @@ def test_corner_and_mode_samples_are_optional():
                   rng.normal(400.0, 40.0, size=300))
     args = plotmod.parse_args(["--corner", "--mode-samples", "--sample-count", "20",
                                "--corner-params", "log_H2O", "T",
-                               "--sample-param", "H2O", "--sample-peaks", "2"])
+                               "--sample-param", "H2O", "--sample-peaks", "2",
+                               "--xsec-path", "/tmp/xsec", "--cia-path", "/tmp/cia"])
     assert args.corner and args.mode_samples
     assert args.sample_count == 20 and args.sample_param == "H2O"
     assert args.sample_peaks == 2
+    assert args.xsec_path == "/tmp/xsec" and args.cia_path == "/tmp/cia"
     for bad in (["--mode-samples"],
                 ["--mode-samples", "--sample-param", "log_H2O"],
                 ["--mode-samples", "--sample-param", "log_H2O", "--sample-peaks", "0"]):
@@ -608,6 +610,69 @@ def test_corner_and_mode_samples_are_optional():
     samples_fig = captured[1][0]
     assert len(samples_fig.axes) >= 2
     assert any(ax.collections for ax in samples_fig.axes if ax.get_visible())
+    matplotlib.pyplot.close("all")
+
+
+def test_mode_spectra_uses_the_selected_peaks():
+    """--mode-samples plots model spectra of samples from each peak."""
+    try:
+        import matplotlib
+        import numpy as np
+    except ImportError:
+        print("SKIP test_mode_spectra_uses_the_selected_peaks (no deps)")
+        return
+    matplotlib.use("Agg")
+    sys.path.insert(0, str(SRC))
+    from types import SimpleNamespace
+    from taurex_memory_profiler import plot as plotmod
+
+    rng = np.random.default_rng(1)
+    h2o = np.concatenate([rng.normal(-4.0, 0.2, 40),
+                          rng.normal(-1.5, 0.2, 40)])
+    temperature = np.concatenate([rng.normal(420.0, 20.0, 40),
+                                  rng.normal(320.0, 20.0, 40)])
+    model = {
+        "model": "TransmissionModel",
+        "names": ["log_H2O", "T"],
+        "latex": [r"$\log(\mathrm{H_2O})$", "$T$"],
+        "tracedata": np.column_stack([h2o, temperature]),
+        "weights": np.ones(80),
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        parfile = tmp / "run.par"
+        parfile.write_text("[Global]\nxsec_path = inputs/xsec\ncia_path = inputs/cia\n")
+        assert plotmod._parfile_global(parfile) == {
+            "xsec_path": "inputs/xsec", "cia_path": "inputs/cia"}
+        assert plotmod._resolve_sample_inputs(parfile) == (
+            (tmp / "inputs/xsec").resolve(), (tmp / "inputs/cia").resolve())
+
+        wlgrid = np.linspace(1.0, 2.0, 8)
+        observation = SimpleNamespace(
+            wavelengthGrid=wlgrid, spectrum=np.full(8, 0.02),
+            errorBar=np.full(8, 1e-4), wavenumberGrid=10000.0 / wlgrid)
+        captured: list = []
+        saved_fig = plotmod.save_fig
+        plotmod.save_fig = lambda fig, base: captured.append((fig, base))
+        saved_obs = plotmod._output_observation
+        saved_spectra = plotmod._sample_spectra
+        plotmod._output_observation = lambda output: (observation, object())
+        plotmod._sample_spectra = lambda output, names, rows, xsec, cia, obs, binner: (
+            np.tile(np.linspace(0.02, 0.03, 8), (len(rows), 1)))
+        try:
+            plotmod.plot_mode_spectra(
+                {"a": model}, {"a": tmp / "out.hdf5"}, tmp / "compare_samples",
+                param="log_H2O", count=5, peaks=2,
+                parfiles={"a": parfile}, xsec_path=str(tmp), cia_path=str(tmp))
+        finally:
+            plotmod.save_fig = saved_fig
+            plotmod._output_observation = saved_obs
+            plotmod._sample_spectra = saved_spectra
+    assert [base.name for _fig, base in captured] == ["compare_samples"]
+    fig = captured[0][0]
+    legend = fig.axes[0].get_legend().get_texts()
+    assert any("peak 1" in text.get_text() for text in legend)
+    assert any("peak 2" in text.get_text() for text in legend)
     matplotlib.pyplot.close("all")
 
 
