@@ -2062,12 +2062,16 @@ def compare_results(runs: list[Run], out_root: Path,
             raise ValueError("--mode-samples requires --sample-param")
         if sample_peaks is None:
             raise ValueError("--mode-samples requires --sample-peaks")
-        plot_mode_spectra(results, outputs,
-                          out_root / f"compare_samples_{safe(sample_param)}_{stem}",
-                          param=sample_param, count=sample_count,
-                          peaks=sample_peaks, parfiles=parfiles,
-                          xsec_path=xsec_path, cia_path=cia_path,
-                          colour_map=run_colours)
+        sample_params = ([sample_param] if isinstance(sample_param, str)
+                         else list(sample_param))
+        for param_name in sample_params:
+            plot_mode_spectra(
+                results, outputs,
+                out_root / f"compare_samples_{safe(param_name)}_{stem}",
+                param=param_name, count=sample_count,
+                peaks=sample_peaks, parfiles=parfiles,
+                xsec_path=xsec_path, cia_path=cia_path,
+                colour_map=run_colours)
 
 
 def print_summary(run: Run, limit_gb: float, project_ranks: int):
@@ -2301,8 +2305,10 @@ def parse_args(argv=None):
     parser.add_argument("--mode-samples", action="store_true",
                         help="also draw posterior samples from the peaks of "
                              "--sample-param, grouped by run")
-    parser.add_argument("--sample-param", default=None, metavar="NAME",
-                        help="fitted parameter whose peaks split the samples "
+    parser.add_argument("--sample-param", action="extend", nargs="+", default=None,
+                        metavar="NAME",
+                        help="fitted parameter(s) whose peaks split the samples; "
+                             "one or more names may be given "
                              "(required with --mode-samples)")
     parser.add_argument("--sample-count", type=int, default=50, metavar="N",
                         help="number of samples to draw per peak and run [50]")

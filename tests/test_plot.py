@@ -575,9 +575,12 @@ def test_corner_and_mode_samples_are_optional():
                                "--sample-param", "H2O", "--sample-peaks", "2",
                                "--xsec-path", "/tmp/xsec", "--cia-path", "/tmp/cia"])
     assert args.corner and args.mode_samples
-    assert args.sample_count == 20 and args.sample_param == "H2O"
+    assert args.sample_count == 20 and args.sample_param == ["H2O"]
     assert args.sample_peaks == 2
     assert args.xsec_path == "/tmp/xsec" and args.cia_path == "/tmp/cia"
+    several = plotmod.parse_args(["--mode-samples", "--sample-param", "T", "log_H2O",
+                                  "lee_mie_q", "--sample-peaks", "2"])
+    assert several.sample_param == ["T", "log_H2O", "lee_mie_q"]
     for bad in (["--mode-samples"],
                 ["--mode-samples", "--sample-param", "log_H2O"],
                 ["--mode-samples", "--sample-param", "log_H2O", "--sample-peaks", "0"]):
