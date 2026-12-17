@@ -659,19 +659,30 @@ def test_mode_spectra_uses_the_selected_peaks():
         plotmod.save_fig = lambda fig, base: captured.append((fig, base))
         saved_obs = plotmod._output_observation
         saved_spectra = plotmod._sample_spectra
+        calls = []
         plotmod._output_observation = lambda output: (observation, object())
-        plotmod._sample_spectra = lambda output, names, rows, xsec, cia, obs, binner: (
-            np.tile(np.linspace(0.02, 0.03, 8), (len(rows), 1)))
+
+        def fake_spectra(output, names, rows, xsec, cia, obs, binner):
+            calls.append(len(rows))
+            return np.tile(np.linspace(0.02, 0.03, 8), (len(rows), 1))
+
+        plotmod._sample_spectra = fake_spectra
         try:
-            plotmod.plot_mode_spectra(
-                {"a": model}, {"a": tmp / "out.hdf5"}, tmp / "compare_samples",
-                param="log_H2O", count=5, peaks=2,
-                parfiles={"a": parfile}, xsec_path=str(tmp), cia_path=str(tmp))
+            for suffix in ("compare_samples", "compare_samples_again"):
+                plotmod.plot_mode_spectra(
+                    {"a": model}, {"a": tmp / "out.hdf5"}, tmp / suffix,
+                    param="log_H2O", count=5, peaks=2,
+                    parfiles={"a": parfile}, xsec_path=str(tmp), cia_path=str(tmp),
+                    cache_dir=tmp / "cache")
         finally:
             plotmod.save_fig = saved_fig
             plotmod._output_observation = saved_obs
             plotmod._sample_spectra = saved_spectra
-    assert [base.name for _fig, base in captured] == ["compare_samples"]
+        cache_files = list((tmp / "cache").glob("sample_spectra_*.npz"))
+    assert [base.name for _fig, base in captured] == ["compare_samples",
+                                                       "compare_samples_again"]
+    assert calls == [5, 5], "second run should reuse the cached spectra"
+    assert cache_files
     fig = captured[0][0]
     assert len(fig.axes) == 2, "spectrum panel + posterior row for one set"
     legend = fig.axes[0].get_legend().get_texts()
@@ -681,6 +692,11 @@ def test_mode_spectra_uses_the_selected_peaks():
     defaults = plotmod.parse_args(["--mode-samples", "--sample-param", "log_H2O",
                                    "--sample-peaks", "2"])
     assert defaults.sample_count == 50
+    folders = plotmod.parse_args(["--in-dir", "inputs", "--out-dir", "outputs",
+                                  "--sample-cache-dir", "cache"])
+    assert folders.input_dir == "inputs"
+    assert folders.output_dir == "outputs"
+    assert folders.sample_cache_dir == "cache"
     matplotlib.pyplot.close("all")
 
 

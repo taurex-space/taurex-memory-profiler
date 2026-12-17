@@ -48,6 +48,7 @@ taurex-mem-plot mem_64_good=memory_logs#12345 \
 from __future__ import annotations
 
 import argparse
+import json
 from fnmatch import fnmatch
 import re
 import shlex
@@ -855,7 +856,7 @@ def plot_compare(runs: list[Run], base: Path, title: str | None = None,
                       f"  ({diff / peaks[first] * 100:+.1f}%)")
 
 
-def run_output(run: Run) -> Path | None:
+def run_output(run: Run, input_dir: Path | None = None) -> Path | None:
     """The file after ``-o``/``--output`` in the command recorded for the run."""
     parts = shlex.split(run.meta.get("command", ""))
     name = None
@@ -869,8 +870,11 @@ def run_output(run: Run) -> Path | None:
     want = Path(name).expanduser()
     base = Path(run.source).expanduser()
     base = base if base.is_dir() else base.parent
-    # the output is looked up next to the logs and one directory up
-    for root in (base, base.parent, Path.cwd()):
+    # the output is looked up next to the logs, one directory up and in input_dir
+    roots = [base, base.parent, Path.cwd()]
+    if input_dir is not None:
+        roots.insert(0, Path(input_dir).expanduser())
+    for root in roots:
         if (root / want).is_file():
             return root / want
     return None
@@ -948,7 +952,7 @@ def read_result(path: Path) -> dict | None:
     return result
 
 
-def run_input(run: Run) -> Path | None:
+def run_input(run: Run, input_dir: Path | None = None) -> Path | None:
     """The input parfile after ``-i``/``--input`` in the command of the run."""
     parts = shlex.split(run.meta.get("command", ""))
     name = None
@@ -962,7 +966,10 @@ def run_input(run: Run) -> Path | None:
     want = Path(name).expanduser()
     base = Path(run.source).expanduser()
     base = base if base.is_dir() else base.parent
-    for root in (base, base.parent, Path.cwd()):
+    roots = [base, base.parent, Path.cwd()]
+    if input_dir is not None:
+        roots.insert(0, Path(input_dir).expanduser())
+    for root in roots:
         if (root / want).is_file():
             return root / want
     return None
@@ -1753,6 +1760,75 @@ def _sample_spectra(output: Path, fit_names, rows, xsec_path: Path, cia_path: Pa
     return np.asarray(spectra)
 
 
+def _sample_cache_path(cache_dir, label, param_name, peaks, count):
+    """The .npz file holding cached sample spectra for one run and parameter."""
+    name = f"sample_spectra_{safe(label)}_{safe(param_name)}_p{peaks}_n{count}.npz"
+    return Path(cache_dir) / name
+
+
+def _sample_cache_key(output, label, param_name, peaks, count, seed, bins,
+                      xsec, cia):
+    """Metadata that must match before a cached sample-spectra file is reused."""
+    output = Path(output)
+    try:
+        stat = output.stat()
+        size, mtime_ns = stat.st_size, stat.st_mtime_ns
+    except OSError:
+        size, mtime_ns = None, None
+    return {
+        "version": 1,
+        "label": str(label),
+        "param": str(param_name),
+        "peaks": int(peaks),
+        "count": int(count),
+        "seed": int(seed),
+        "bins": int(bins),
+        "output": str(output.resolve()),
+        "output_size": size,
+        "output_mtime_ns": mtime_ns,
+        "xsec_path": str(Path(xsec).resolve()),
+        "cia_path": str(Path(cia).resolve()),
+    }
+
+
+def _load_sample_cache(path, expected, groups_label, peaks, n_wavelength):
+    """Load cached per-peak sample spectra if the metadata and shapes match."""
+    if path is None or not Path(path).is_file():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["meta"].item()))
+            if meta != expected:
+                return None
+            spectra = []
+            for index in range(peaks):
+                key = f"peak_{index}"
+                if key not in data:
+                    return None
+                array = np.asarray(data[key], dtype=float)
+                if array.shape != (len(groups_label[index]), n_wavelength):
+                    return None
+                spectra.append(array)
+            return spectra
+    except Exception:
+        return None
+
+
+def _save_sample_cache(path, metadata, peak_spectra):
+    """Store sample spectra atomically so a partial file is never reused."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"meta": json.dumps(metadata)}
+        for index, spectra in enumerate(peak_spectra):
+            payload[f"peak_{index}"] = np.asarray(spectra, dtype=float)
+        temp = path.with_name(path.name + ".tmp.npz")
+        np.savez_compressed(temp, **payload)
+        temp.replace(path)
+    except OSError as error:
+        print(f"    warning: could not store sample-spectra cache {path}: {error}")
+
+
 def _peak_colours(colour, count):
     """Lightness variants of a run colour, one per peak of that run."""
     base = to_rgba(colour)[:3]
@@ -1768,7 +1844,7 @@ def plot_mode_spectra(results: dict[str, dict], outputs: dict[str, Path], base: 
                       param: str, count: int = 50, peaks: int = 2,
                       parfiles: dict[str, Path | None] | None = None,
                       xsec_path=None, cia_path=None, seed: int = 0,
-                      bins: int = 80, colour_map=None):
+                      bins: int = 80, colour_map=None, cache_dir=None):
     """Plot full model spectra of equal samples from the peaks of `param`."""
     _without_broken_mpi()
     prepared = _prepare_mode_samples(results, param, count, peaks, seed, bins)
@@ -1812,19 +1888,37 @@ def plot_mode_spectra(results: dict[str, dict], outputs: dict[str, Path], base: 
             if observation is None:
                 print(f"  no sample spectra for {label}: output has no Observed group")
                 continue
-            peak_spectra = []
-            for peak_index in range(peaks):
-                chosen = groups[label][peak_index]
-                if len(chosen) == 0:
+            n_wavelength = observation.wavelengthGrid.size
+            cache_path = None
+            cache_key = None
+            cached = None
+            if cache_dir is not None:
+                cache_path = _sample_cache_path(cache_dir, label, param_name,
+                                                peaks, count)
+                cache_key = _sample_cache_key(
+                    output, label, param_name, peaks, count, seed, bins,
+                    xsec, cia)
+                cached = _load_sample_cache(cache_path, cache_key, groups[label],
+                                            peaks, n_wavelength)
+            if cached is not None:
+                peak_spectra = cached
+                print(f"    {label}: using cached sample spectra ({cache_path})")
+            else:
+                peak_spectra = []
+                for peak_index in range(peaks):
+                    chosen = groups[label][peak_index]
+                    if len(chosen) == 0:
+                        peak_spectra.append(np.empty((0, n_wavelength)))
+                        continue
+                    rows = model["tracedata"][chosen]
+                    print(f"    {label}: computing {len(rows)} spectra "
+                          f"for peak {peak_index + 1}")
                     peak_spectra.append(
-                        np.empty((0, observation.wavelengthGrid.size)))
-                    continue
-                rows = model["tracedata"][chosen]
-                print(f"    {label}: computing {len(rows)} spectra "
-                      f"for peak {peak_index + 1}")
-                peak_spectra.append(
-                    _sample_spectra(output, model["names"], rows, xsec, cia,
-                                    observation, binner))
+                        _sample_spectra(output, model["names"], rows, xsec, cia,
+                                        observation, binner))
+                if cache_path is not None and cache_key is not None:
+                    _save_sample_cache(cache_path, cache_key, peak_spectra)
+                    print(f"    {label}: stored sample spectra in {cache_path}")
         except Exception as error:  # noqa: BLE001 - report which run/peaks failed
             print(f"  no sample spectra for {label}: {error}")
             continue
@@ -1973,7 +2067,7 @@ def plot_posteriors(results: dict[str, dict], base: Path, colour_map=None):
     save_fig(fig, base)
 
 
-def finished_output(run: Run, output: Path) -> Path | None:
+def finished_output(run: Run, output: Path, input_dir: Path | None = None) -> Path | None:
     """A finished output with the same name, when `output` is a ``--light`` one.
 
     A ``--light`` run writes only ``ModelParameters``, and the finished chain of
@@ -1988,6 +2082,9 @@ def finished_output(run: Run, output: Path) -> Path | None:
     base = base if base.is_dir() else base.parent
     candidates = [base, base.parent, base.parent / "tmp_postprocess",
                   Path.cwd(), Path.cwd() / "tmp_postprocess"]
+    if input_dir is not None:
+        input_dir = Path(input_dir).expanduser()
+        candidates = [input_dir, input_dir / "tmp_postprocess"] + candidates
     for root in candidates:
         candidate = root / name
         if candidate.is_file() and candidate.resolve() != output.resolve():
@@ -2000,14 +2097,16 @@ def compare_results(runs: list[Run], out_root: Path,
                     corner: bool = False, corner_params=None,
                     mode_samples: bool = False, sample_param=None,
                     sample_count: int = 50, sample_peaks: int | None = 2,
-                    xsec_path=None, cia_path=None, colour_map=None):
+                    xsec_path=None, cia_path=None, colour_map=None,
+                    input_dir=None, sample_cache_dir=None):
     """Read every run's results and write one comparison figure per quantity."""
     explicit = explicit or {}
     results: dict[str, dict] = {}
     outputs: dict[str, Path] = {}
     parfiles: dict[str, Path | None] = {}
     for run in runs:
-        output = explicit.get(run.label) or explicit.get(None) or run_output(run)
+        output = (explicit.get(run.label) or explicit.get(None)
+                  or run_output(run, input_dir))
         if output is None:
             print(f"  no results comparison for {run.label}: the -o of its command "
                   "is not next to the logs (pass the output with --output)")
@@ -2017,7 +2116,7 @@ def compare_results(runs: list[Run], out_root: Path,
             # the -o of a --light run has no results; the finished chain of the
             # same retrieval has the same name, and that is what the figures
             # are drawn from
-            other = finished_output(run, output)
+            other = finished_output(run, output, input_dir)
             if other is not None:
                 result = read_result(other)
                 if result is not None:
@@ -2030,7 +2129,7 @@ def compare_results(runs: list[Run], out_root: Path,
             continue
         results[run.label] = result
         outputs[run.label] = Path(output)
-        parfiles[run.label] = run_input(run)
+        parfiles[run.label] = run_input(run, input_dir)
     if len(results) < 2 and not (corner or mode_samples):
         print("  no results figures: fewer than two runs have a finished output")
         return
@@ -2064,6 +2163,8 @@ def compare_results(runs: list[Run], out_root: Path,
             raise ValueError("--mode-samples requires --sample-peaks")
         sample_params = ([sample_param] if isinstance(sample_param, str)
                          else list(sample_param))
+        cache_dir = (Path(sample_cache_dir).expanduser() if sample_cache_dir
+                     else out_root / "sample_spectra_cache")
         for param_name in sample_params:
             plot_mode_spectra(
                 results, outputs,
@@ -2071,7 +2172,7 @@ def compare_results(runs: list[Run], out_root: Path,
                 param=param_name, count=sample_count,
                 peaks=sample_peaks, parfiles=parfiles,
                 xsec_path=xsec_path, cia_path=cia_path,
-                colour_map=run_colours)
+                colour_map=run_colours, cache_dir=cache_dir)
 
 
 def print_summary(run: Run, limit_gb: float, project_ranks: int):
@@ -2273,7 +2374,16 @@ def parse_args(argv=None):
     parser.add_argument("--label-a", default=None, help="label of the first run (legacy)")
     parser.add_argument("--label-b", default=None, help="label of the second run (legacy)")
     parser.add_argument("--label-c", default=None, help="label of the third run (legacy)")
-    parser.add_argument("--output-dir", default=None, help="where to write the figures")
+    parser.add_argument("--input-dir", "--in-dir", dest="input_dir", default=None,
+                        metavar="DIR",
+                        help="directory to search for each run's output HDF5 and "
+                             "parfile, in addition to next to the logs and cwd")
+    parser.add_argument("--output-dir", "--out-dir", dest="output_dir", default=None,
+                        help="where to write the figures and the default sample cache")
+    parser.add_argument("--sample-cache-dir", default=None, metavar="DIR",
+                        help="directory for cached sample spectra, read when present "
+                             "and written when generated "
+                             "[<output-dir>/sample_spectra_cache]")
     parser.add_argument("--rss", action="store_true",
                         help="plot RSS instead of Pss (double-counts shared memory)")
     parser.add_argument("--limit-gb", type=float, default=DEFAULT_LIMIT_GB,
@@ -2545,6 +2655,9 @@ def main(argv=None):
     for spec in args.output or []:
         spec_label, spec_path, _ = split_spec(spec)
         explicit[spec_label] = spec_path.expanduser().resolve()
+    input_dir = Path(args.input_dir).expanduser() if args.input_dir else None
+    sample_cache_dir = (Path(args.sample_cache_dir).expanduser()
+                        if args.sample_cache_dir else None)
     if not args.no_results and (len(runs) > 1 or args.corner or args.mode_samples):
         compare_results(runs, out_root, explicit, corner=args.corner,
                         corner_params=args.corner_params,
@@ -2553,7 +2666,8 @@ def main(argv=None):
                         sample_count=args.sample_count,
                         sample_peaks=args.sample_peaks,
                         xsec_path=args.xsec_path, cia_path=args.cia_path,
-                        colour_map=colour_map)
+                        colour_map=colour_map, input_dir=input_dir,
+                        sample_cache_dir=sample_cache_dir)
 
     # --compare also draws each run on its own, so the runs are readable one by
     # one before they are overlaid.
